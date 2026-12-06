@@ -51,14 +51,22 @@
 }
 
 # ethics_check on a paper object: its statements of data collection from
-# people (`live`) and of ethics approval (`ethics`).
+# people (`live`) and of ethics approval (`ethics`). From metacheck 0.4.4.37
+# on, ethics_check marks the sentences that show the authors' own data
+# collection in its table (`live_data`), and its summary table no longer has
+# `live_data_statements` (its `data_source_statements` also holds sentences
+# about existing data); before, they were in the summary table.
 .tdc_ethics_statements <- function(paper) {
   none <- list(live = character(0), ethics = character(0))
   ec <- tryCatch(metacheck::module_run(paper, "ethics_check"), error = function(e) NULL)
   st <- ec$summary_table
   if (is.null(st) || !nrow(st)) return(none)
   clean <- function(x) { x <- unlist(x); unique(x[!is.na(x) & nzchar(x)]) }
-  list(live = clean(st$live_data_statements), ethics = clean(st$ethics_statements))
+  tbl <- ec$table
+  live <- if (is.data.frame(tbl) && "live_data" %in% names(tbl)) {
+    tbl$text[tbl$live_data %in% TRUE]
+  } else st$live_data_statements
+  list(live = clean(live), ethics = clean(st$ethics_statements))
 }
 
 # A text (the README) as a paper object of sentences, for ethics_check.

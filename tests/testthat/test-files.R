@@ -85,6 +85,16 @@ test_that(".tdc_check_name_characters: a package without folders", {
   expect_equal(nrow(tdc$.tdc_names(files_of("b.csv"), character(0))), 1)
 })
 
+test_that(".tdc_naming_rules: metacheck's naming rules, from its newer or older function", {
+  expect_equal(tdc$.tdc_naming_rules("raw data.csv"), "spaces")
+  expect_equal(tdc$.tdc_naming_rules("c&d.csv"), "special-characters")
+  expect_equal(tdc$.tdc_naming_rules("fine_name-1.csv"), character(0))
+  # metacheck before 0.5.2 has .file_naming_check_one() only
+  old <- new.env()
+  old$.file_naming_check_one <- function(file_name) data.frame(rule = "spaces", detail = "contains a space")
+  expect_equal(tdc$.tdc_naming_rules("a b.csv", ns = old), "spaces")
+})
+
 test_that(".tdc_name_styles", {
   expect_equal(tdc$.tdc_name_styles("raw_data.csv"), "snake_case")
   expect_equal(tdc$.tdc_name_styles("raw-data.csv"), "kebab-case")
