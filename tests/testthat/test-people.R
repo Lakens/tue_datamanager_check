@@ -34,6 +34,22 @@ test_that(".tdc_people: data collection described in the README", {
   expect_match(out$quote, "Participants were recruited")
 })
 
+test_that(".tdc_ethics_statements: ethics_check's statements, in its newer and older output", {
+  p <- metacheck::test_paper(text = c("In this study, 40 students completed an online questionnaire.",
+                                      "Participants were recruited via the participant pool and gave informed consent."))
+  expect_match(tdc$.tdc_ethics_statements(p)$live, "Participants were recruited")
+  # metacheck before 0.4.4.37: the statements in the summary table
+  testthat::local_mocked_bindings(
+    module_run = function(paper, module, ...) {
+      list(summary_table = data.frame(paper_id = "x", live_data_statements = I(list("We recruited 20 people.")),
+                                      ethics_statements = I(list(NA_character_))))
+    },
+    .package = "metacheck")
+  out <- tdc$.tdc_ethics_statements(p)
+  expect_equal(out$live, "We recruited 20 people.")
+  expect_equal(out$ethics, character(0))
+})
+
 test_that(".tdc_people: without a local model and without evidence, unclear", {
   no_llm()
   out <- people(readme_text = "The data of the measurements.")

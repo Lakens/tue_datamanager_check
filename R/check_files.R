@@ -185,6 +185,20 @@
              name = c(basename(folders), basename(files$path)))
 }
 
+# The rules of metacheck's naming check that one name breaks ("spaces",
+# "special-characters", "diacritics"). metacheck replaced
+# .file_naming_check_one() by .file_naming_check_names(), which checks many
+# names at once with the same rules, on 5 December 2026 (version 0.5.2); the
+# older one is used with an older metacheck. `ns`: where to find them (a
+# test gives the older one only).
+.tdc_naming_rules <- function(name, ns = asNamespace("metacheck")) {
+  if (exists(".file_naming_check_names", envir = ns, inherits = FALSE)) {
+    get(".file_naming_check_names", envir = ns)(name)$rule
+  } else {
+    get(".file_naming_check_one", envir = ns)(name)$rule
+  }
+}
+
 # A space or a forbidden character fails; any other character metacheck's
 # naming check flags (outside letters, digits, "_", "-" and "."; accented
 # letters among them) is a warn.
@@ -193,7 +207,7 @@
   title <- "No spaces or special characters in names"
   rows <- lapply(seq_len(nrow(nm)), function(i) {
     name <- nm$name[[i]]
-    flagged <- metacheck:::.file_naming_check_one(name)$rule
+    flagged <- .tdc_naming_rules(name)
     if (!length(flagged)) return(NULL)
     chars <- unique(strsplit(gsub("[A-Za-z0-9._ -]", "", name), "")[[1]])
     forbidden <- chars[grepl(.tdc_forbidden_re, chars)]
