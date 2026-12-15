@@ -59,13 +59,20 @@
   rev <- rd$revised
   revised <- if (!is.null(rev$text)) {
     fence <- .tdc_code_fence(rev$text)
-    c("**Revised README** (written by AI from the researcher's README and the package's files; check it before use):",
+    header <- if (identical(rev$method, "template")) {
+      why_txt <- if (!is.null(rev$note) && nzchar(trimws(rev$note))) .tdc_short_quote(rev$note, 160) else "no local AI model configured"
+      sprintf("**Revised README** (drafted from the TU/e template, the package's files and your README — %s; fill in the `[TO ADD]` lines before use):", why_txt)
+    } else {
+      "**Revised README** (written by AI from the researcher's README and the package's files; check it before use):"
+    }
+    c(header,
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
                                      paste(.tdc_inline_code(rev$added), collapse = ", ")),
       if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
+      if (!is.null(rev$write_note) && nzchar(rev$write_note)) rev$write_note,
       paste(c("::: {style=\"max-height: 40em; overflow: auto;\"}", fence, rev$text, fence, ":::"), collapse = "\n"))
   } else if (!is.null(rev$note)) {
-    paste("**Revised README:**", rev$note)
+    paste("**Revised README:**", .tdc_short_quote(rev$note, 200))
   }
   c("#### 1.2 README",
     .tdc_report_items(s12),
@@ -131,12 +138,19 @@
   rev <- rd$revised
   revised <- if (!is.null(rev$text)) {
     fence <- .tdc_code_fence(rev$text)
-    c("Written by AI from the researcher's README and the package's files; check it before use.",
+    intro_line <- if (identical(rev$method, "template")) {
+      why_txt <- if (!is.null(rev$note) && nzchar(trimws(rev$note))) .tdc_short_quote(rev$note, 160) else "no local AI model configured"
+      sprintf("Drafted from the TU/e template, the package's files and your README (%s); fill in the `[TO ADD]` lines before use.", why_txt)
+    } else {
+      "Written by AI from the researcher's README and the package's files; check it before use."
+    }
+    c(intro_line,
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
                                      paste(.tdc_inline_code(rev$added), collapse = ", ")),
       if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
+      if (!is.null(rev$write_note) && nzchar(rev$write_note)) rev$write_note,
       paste(c(fence, rev$text, fence), collapse = "\n"))
-  } else if (!is.null(rev$note)) rev$note
+  } else if (!is.null(rev$note)) .tdc_short_quote(rev$note, 200)
   fold("readme_template",
        c(if (!is.null(sec_tbl)) metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl), escape = TRUE),
          if (!is.null(revised)) c("**Revised README**", revised)),

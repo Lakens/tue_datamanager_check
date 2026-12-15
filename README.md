@@ -24,7 +24,7 @@ Each check gives one of five results: *to fix*, *to improve*, *decide by hand*, 
   OLLAMA_CONTEXT_LENGTH=16384 ollama serve
   ```
 
-  Without a local model, the README is checked by its headings and labels instead, no revised README is written, and whether people took part is decided from the data and the README alone (else it is "decide by hand").
+  Without a local model, the README is checked by its headings and labels instead, the revised README is drafted deterministically from the TU/e template with `[TO ADD]` placeholders, and whether people took part is decided from the data and the README alone (else it is "decide by hand").
 
 ## Install the module
 
