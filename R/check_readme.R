@@ -48,17 +48,73 @@
 # -- README existence -------------------------------------------------------
 
 # The README: at the top of the package, as TXT or MD (or without an
-# extension), else any README. NULL when there is none.
-.tdc_find_readme <- function(files) {
+# extension), else any README in a subfolder or inside a local nested zip
+# (`members`). Separates placement status (top-level TXT/MD) from readable
+# content selection so a top-level README.pdf does not block inspection of a
+# readable docs/README.md, and skips binary zip members before extraction.
+# NULL when there is none.
+.tdc_find_readme <- function(files, members = NULL, budget = NULL) {
   is_readme <- files$doc_role %in% "readme"
-  if (!any(is_readme)) return(NULL)
-  cand <- files[is_readme, , drop = FALSE]
+  cand <- if (any(is_readme)) {
+    f <- files[is_readme, c("path", "ext", "location"), drop = FALSE]
+    f$size <- if ("size" %in% names(files)) files$size[is_readme] else rep(NA_real_, nrow(f))
+    f$zip <- rep(NA_character_, nrow(f))
+    f$member <- rep(NA_character_, nrow(f))
+    f$from_zip <- rep(FALSE, nrow(f))
+    f
+  } else NULL
+  if (!is.null(members) && is.data.frame(members) && nrow(members) && "doc_role" %in% names(members)) {
+    m_rd <- members$doc_role %in% "readme"
+    if (any(m_rd)) {
+      m <- members[m_rd, c("path", "ext", "location", "zip", "member"), drop = FALSE]
+      m$size <- if ("size" %in% names(members)) members$size[m_rd] else rep(NA_real_, nrow(m))
+      m$from_zip <- rep(TRUE, nrow(m))
+      m <- m[, c("path", "ext", "location", "size", "zip", "member", "from_zip"), drop = FALSE]
+      cand <- if (is.null(cand)) m else rbind(cand, m)
+    }
+  }
+  if (is.null(cand) || !nrow(cand)) return(NULL)
   cand$at_top <- !grepl("/", cand$path)
   cand$text_format <- cand$ext %in% c("txt", "md", "markdown", "")
-  cand <- cand[order(!(cand$at_top & cand$text_format), !cand$at_top), , drop = FALSE]
-  list(path = cand$path[[1]], location = cand$location[[1]],
-       ok = cand$at_top[[1]] && cand$text_format[[1]],
-       at_top = cand$at_top[[1]], text_format = cand$text_format[[1]])
+  # Placement ordering: top+text first, then top, then non-zip, then text
+  cand_place <- cand[order(!(cand$at_top & cand$text_format), !cand$at_top, cand$from_zip, !cand$text_format), , drop = FALSE]
+  best <- cand_place[1, , drop = FALSE]
+  # Content ordering: iterate ordered plain-text candidates until one actually
+  # decodes to non-empty, non-LFS text (so an unavailable, empty, binary-
+  # disguised or LFS-pointer README.md does not hide a readable docs/README.txt).
+  cand_text <- cand[order(!cand$text_format, !cand$at_top, cand$from_zip), , drop = FALSE]
+  mc_ns <- asNamespace("metacheck")
+  lfs_fn <- if (exists(".lfs_pointer_size", envir = mc_ns, inherits = FALSE)) {
+    get(".lfs_pointer_size", envir = mc_ns, inherits = FALSE)
+  } else NULL
+  content <- cand_text[1, , drop = FALSE]
+  loc <- NA_character_
+  for (i in seq_len(nrow(cand_text))) {
+    if (!isTRUE(cand_text$text_format[[i]])) break
+    row_i <- cand_text[i, , drop = FALSE]
+    loc_i <- row_i$location[[1]]
+    if ((is.na(loc_i) || !nzchar(loc_i) || !file.exists(loc_i)) && isTRUE(row_i$from_zip[[1]])) {
+      loc_i <- .tdc_local_copy(row_i, max_bytes = 2e6, budget = budget) %||% NA_character_
+    }
+    if (is.na(loc_i) || !nzchar(loc_i) || !file.exists(loc_i)) next
+    if (!is.null(lfs_fn)) {
+      lfs_sz <- tryCatch(lfs_fn(loc_i), error = function(e) NA_real_)
+      if (length(lfs_sz) && !is.na(lfs_sz[[1]])) next
+    }
+    txt_i <- .tdc_read_text(loc_i)
+    if (!is.null(txt_i) && nzchar(trimws(txt_i))) {
+      content <- row_i
+      loc <- loc_i
+      break
+    }
+  }
+  list(path = best$path[[1]],
+       content_path = content$path[[1]],
+       all_paths = cand_place$path,
+       n_found = nrow(cand_place),
+       location = loc,
+       ok = best$at_top[[1]] && best$text_format[[1]],
+       at_top = best$at_top[[1]], text_format = best$text_format[[1]])
 }
 
 .tdc_check_readme_exists <- function(readme, rules, listing_incomplete = FALSE) {
@@ -77,14 +133,27 @@
     return(.tdc_item("readme_exists", "1.2", title, "pass",
                      sprintf("%s is at the top of the package.", .tdc_inline_code(readme$path))))
   }
-  problems <- c(if (!readme$at_top) "not at the top of the package",
-                if (!readme$text_format) "not plain text or Markdown")
   if (isTRUE(listing_incomplete)) {
-    return(.tdc_item("readme_exists", "1.2", title, "manual",
-                     sprintf("The listed README (%s) is %s, and the repository listing is incomplete.",
-                             .tdc_inline_code(readme$path), paste(problems, collapse = " and ")),
+    found_msg <- if ((readme$n_found %||% 1L) > 1L) {
+      sprintf("No plain-text or Markdown README was found at the top of the listed files (found: %s), and the repository listing is incomplete.",
+              .tdc_list(.tdc_inline_code(readme$all_paths), 5))
+    } else {
+      problems <- c(if (!readme$at_top) "not at the top of the package",
+                    if (!readme$text_format) "not plain text or Markdown")
+      sprintf("The listed README (%s) is %s, and the repository listing is incomplete.",
+              .tdc_inline_code(readme$path), paste(problems, collapse = " and "))
+    }
+    return(.tdc_item("readme_exists", "1.2", title, "manual", found_msg,
                      "Check the repository directly to verify that a README.txt or README.md is at the top."))
   }
+  if ((readme$n_found %||% 1L) > 1L) {
+    return(.tdc_item("readme_exists", "1.2", title, .tdc_sev(rules, "readme-not-top-or-text"),
+                     sprintf("No plain-text or Markdown README was found at the top of the package (found: %s).",
+                             .tdc_list(.tdc_inline_code(readme$all_paths), 5)),
+                     "Put a README.txt or README.md at the top."))
+  }
+  problems <- c(if (!readme$at_top) "not at the top of the package",
+                if (!readme$text_format) "not plain text or Markdown")
   .tdc_item("readme_exists", "1.2", title, .tdc_sev(rules, "readme-not-top-or-text"),
             sprintf("The only README (%s) is %s.", .tdc_inline_code(readme$path), paste(problems, collapse = " and ")),
             "Put a README.txt or README.md at the top.")
