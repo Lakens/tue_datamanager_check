@@ -1,5 +1,124 @@
 # The package to check: where it is, and its file and folder tables.
 
+# Normalise a remote repository URL or DOI input (only called when `x` is not
+# an existing local path). Accepts http(s) URLs, bare DOIs ("10.5281/zenodo.1"),
+# "doi:10.xxxx/..." and "(dx.)doi.org/...". Returns a URL string, or NULL when
+# `x` does not look like a URL or DOI.
+.tdc_normalise_url <- function(x) {
+  if (!is.character(x) || length(x) != 1 || is.na(x)) return(NULL)
+  s <- trimws(x)
+  if (!nzchar(s)) return(NULL)
+  if (grepl("^https?://", s, ignore.case = TRUE)) return(s)
+  if (grepl("^doi\\s*:\\s*10\\.\\d{4,9}/\\S+$", s, ignore.case = TRUE, perl = TRUE)) {
+    return(paste0("https://doi.org/", sub("^doi\\s*:\\s*", "", s, ignore.case = TRUE, perl = TRUE)))
+  }
+  if (grepl("^10\\.\\d{4,9}/\\S+$", s, perl = TRUE)) {
+    return(paste0("https://doi.org/", s))
+  }
+  if (grepl("^(?:dx\\.)?doi\\.org/10\\.\\d{4,9}/\\S+$", s, ignore.case = TRUE, perl = TRUE)) {
+    return(paste0("https://", s))
+  }
+  NULL
+}
+
+# Normalise a zip member path for safety and uniqueness checks.
+.tdc_norm_zip_member <- function(name) {
+  s <- gsub("\\\\", "/", as.character(name))
+  s <- gsub("/+", "/", s)
+  s <- sub("^(\\./)+", "", s)
+  gsub("/\\.(?=/|$)", "", s, perl = TRUE)
+}
+
+# Unpack a local zip safely, refusing paths that escape `exdir` ("../",
+# absolute paths, or Windows drive letters), duplicate normalised destinations,
+# and failing loudly on listing/extraction warnings, errors, missing members,
+# or size mismatches so a partially unpacked archive is never silently checked.
+.tdc_safe_unzip <- function(zip_path, exdir) {
+  list_warns <- character(0)
+  lst <- tryCatch(
+    withCallingHandlers(
+      utils::unzip(zip_path, list = TRUE),
+      warning = function(w) {
+        list_warns <<- c(list_warns, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) stop("The zip file could not be opened: ", conditionMessage(e), call. = FALSE)
+  )
+  if (length(list_warns)) {
+    stop("The zip file could not be opened cleanly: ", paste(unique(list_warns), collapse = "; "), call. = FALSE)
+  }
+  if (!is.data.frame(lst)) {
+    stop("The zip file could not be opened.", call. = FALSE)
+  }
+  expected_rel <- character(0)
+  expected_len <- numeric(0)
+  if (nrow(lst) > 0) {
+    raw_names <- as.character(lst$Name)
+    if (any(is.na(raw_names) | !nzchar(raw_names))) {
+      stop("The zip file contains unsafe paths and cannot be unpacked.", call. = FALSE)
+    }
+    bad <- grepl("(^|[/\\\\])\\.\\.([/\\\\]|$)", raw_names) |
+      grepl("^([/\\\\]|[A-Za-z]:)", raw_names)
+    if (any(bad)) stop("The zip file contains unsafe paths and cannot be unpacked.", call. = FALSE)
+    norm_names <- .tdc_norm_zip_member(raw_names)
+    is_dir <- grepl("/$", norm_names) | !nzchar(norm_names)
+    file_idx <- which(!is_dir)
+    expected_rel <- norm_names[file_idx]
+    if (length(expected_rel) && (anyDuplicated(expected_rel) || anyDuplicated(tolower(expected_rel)))) {
+      stop("The zip file contains duplicate member paths and cannot be unpacked.", call. = FALSE)
+    }
+    expected_len <- if ("Length" %in% names(lst)) suppressWarnings(as.numeric(lst$Length[file_idx])) else rep(NA_real_, length(file_idx))
+    if (length(expected_rel) && any(is.na(expected_len) | !is.finite(expected_len) | expected_len < 0)) {
+      stop("The zip file contains members with unverifiable sizes and cannot be unpacked.", call. = FALSE)
+    }
+  }
+  warns <- character(0)
+  extracted <- tryCatch(
+    withCallingHandlers(
+      utils::unzip(zip_path, exdir = exdir),
+      warning = function(w) {
+        warns <<- c(warns, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) stop("The zip file could not be unpacked: ", conditionMessage(e), call. = FALSE)
+  )
+  if (length(warns)) {
+    stop("The zip file could not be unpacked completely: ", paste(unique(warns), collapse = "; "), call. = FALSE)
+  }
+  if (length(expected_rel) > 0L) {
+    targets <- file.path(exdir, expected_rel)
+    links <- Sys.readlink(targets)
+    is_link <- !is.na(links) & nzchar(links)
+    info <- file.info(targets)
+    ok <- file.exists(targets) & (info$isdir %in% FALSE) & !is_link & utils::file_test("-f", targets)
+    if (!all(ok)) {
+      stop("The zip file could not be unpacked completely.", call. = FALSE)
+    }
+    canon_targets <- normalizePath(targets, winslash = "/", mustWork = TRUE)
+    actual_rel <- .tdc_norm_zip_member(list.files(exdir, recursive = TRUE, all.files = TRUE, no.. = TRUE))
+    if (length(unique(canon_targets)) != length(expected_rel) ||
+        length(actual_rel) != length(expected_rel) ||
+        !setequal(actual_rel, expected_rel)) {
+      stop("The zip file could not be unpacked completely (member mismatch).", call. = FALSE)
+    }
+    sizes <- info$size
+    if (any(is.na(sizes) | !is.finite(sizes) | sizes != expected_len)) {
+      stop("The zip file could not be unpacked completely (extracted size mismatch).", call. = FALSE)
+    }
+  }
+  extracted
+}
+
+# Whether metacheck's repo_check() supports `check_ownership = FALSE`
+# (metacheck >= 0.6.0.12). Checked by argument name rather than version number,
+# as for reproducibility_check's `layout`.
+.tdc_has_check_ownership <- function() {
+  tryCatch("check_ownership" %in% names(metacheck::module_info("repo_check")$arg_defaults),
+           error = function(e) FALSE)
+}
+
 # The package folder. A zip is unpacked into a temporary folder so its
 # contents can be checked (RAPS asks for unzipped packages; section 2 reports
 # it). A folder that holds only one folder (apart from junk files such as
@@ -10,29 +129,33 @@
 # Returns list(path, zipped, wrapper, outer_junk, given); path is NULL without
 # local_path.
 .tdc_package <- function(local_path) {
-  out <- list(path = NULL, zipped = FALSE, wrapper = NULL, outer_junk = character(0),
+  out <- list(path = NULL, root = NULL, zipped = FALSE, wrapper = NULL, outer_junk = character(0),
               given = local_path, fetched = NULL)
   if (is.null(local_path)) return(out)
-  if (grepl("^https?://", local_path, ignore.case = TRUE)) {
-    f <- .tdc_fetch_repo(local_path)
-    out$path <- f$path
-    out$outer_junk <- f$junk
-    out$fetched <- f
-    return(out)
+  if (!file.exists(local_path)) {
+    url <- .tdc_normalise_url(local_path)
+    if (!is.null(url)) {
+      f <- .tdc_fetch_repo(url)
+      out$path <- f$path
+      out$root <- f$path
+      out$outer_junk <- f$junk
+      out$fetched <- f
+      return(out)
+    }
+    stop("No folder or file found at ", local_path)
   }
-  if (!file.exists(local_path)) stop("No folder or file found at ", local_path)
   path <- normalizePath(local_path, winslash = "/", mustWork = TRUE)
   if (!dir.exists(path)) {
     if (!grepl("\\.zip$", path, ignore.case = TRUE)) {
       stop("local_path must be a folder, or a zip of one: ", local_path)
     }
-    tmp <- file.path(tempdir(), paste0("tdc_", tools::file_path_sans_ext(basename(path))))
-    unlink(tmp, recursive = TRUE)
-    dir.create(tmp)
-    utils::unzip(path, exdir = tmp)
+    tmp <- tempfile("tdc_zip_")
+    dir.create(tmp, recursive = TRUE)
+    .tdc_safe_unzip(path, exdir = tmp)
     out$zipped <- TRUE
-    path <- tmp
+    path <- normalizePath(tmp, winslash = "/", mustWork = TRUE)
   }
+  out$root <- path
   prefix <- ""
   repeat {
     entries <- list.files(path, all.files = TRUE, no.. = TRUE)
@@ -64,9 +187,19 @@
 # Returns list(path, url, n_files, not_fetched, junk).
 .tdc_fetch_repo <- function(url, max_file_size = 100, max_download_size = 500) {
   paper <- metacheck::test_paper(text = url, url = url)
-  rc <- metacheck::module_run(paper, "repo_check")
+  paper$info$title <- url
+  has_own <- .tdc_has_check_ownership()
+  rc <- if (has_own) {
+    metacheck::module_run(paper, "repo_check", check_ownership = FALSE)
+  } else {
+    metacheck::module_run(paper, "repo_check")
+  }
   files <- rc$table
   if (is.null(files) || !nrow(files)) {
+    if (!has_own && !is.null(rc$table_not_checked) && nrow(rc$table_not_checked)) {
+      stop("Listing ", url, " requires metacheck >= 0.6.0.12 (repo_check(check_ownership = FALSE)).",
+           call. = FALSE)
+    }
     why <- if (!is.null(rc$gated_repos) && nrow(rc$gated_repos)) paste0(" (", paste(unique(rc$gated_repos[[ncol(rc$gated_repos)]]), collapse = "; "), ")") else ""
     stop("No files could be listed at ", url, why, call. = FALSE)
   }
