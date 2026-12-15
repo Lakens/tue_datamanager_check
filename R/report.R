@@ -15,10 +15,11 @@
 # pass or fail: "yes, from the README: '40 participants ...'".
 .tdc_people_result <- function(people) {
   answer <- c(yes = "yes", no = "no", unclear = "unclear, decide by hand")[[people$answer]]
+  src <- .tdc_escape_md_text(people$source %||% "")
   if (nzchar(people$quote %||% "")) {
-    sprintf("%s, from %s: \"%s\"", answer, people$source, .tdc_short_quote(people$quote))
-  } else if (people$answer != "unclear" && nzchar(people$source %||% "")) {
-    sprintf("%s, from %s", answer, people$source)
+    sprintf("%s, from %s: \"%s\"", answer, src, .tdc_short_quote(people$quote))
+  } else if (people$answer != "unclear" && nzchar(src)) {
+    sprintf("%s, from %s", answer, src)
   } else answer
 }
 
@@ -28,11 +29,11 @@
   statements <- people$ethics_statements
   c("#### 1.3 Research with human participants or personal data",
     .tdc_report_items(s13),
-    if (length(people$read)) sprintf("Read to decide this: %s.", .tdc_list(people$read, 6)),
+    if (length(people$read)) sprintf("Read to decide this: %s.", .tdc_list(.tdc_escape_md_text(people$read), 6)),
     if (length(statements)) c(
       "**Ethics statements found** (metacheck's ethics_check; a statement is no approval letter):",
       unlist(lapply(names(statements), function(n) {
-        sprintf("- In %s: \"%s\"", n, vapply(utils::head(statements[[n]], 3), .tdc_short_quote, character(1), n = 200))
+        sprintf("- In %s: \"%s\"", .tdc_escape_md_text(n), vapply(utils::head(statements[[n]], 3), .tdc_short_quote, character(1), n = 200))
       }))))
 }
 
@@ -49,8 +50,8 @@
   revised <- if (!is.null(rev$text)) {
     c("**Revised README** (written by AI from the researcher's README and the package's files; check it before use):",
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
-                                     paste0("`", rev$added, "`", collapse = ", ")),
-      if (!is.null(rev$file)) sprintf("Saved as `%s`.", basename(rev$file)),
+                                     paste(.tdc_inline_code(rev$added), collapse = ", ")),
+      if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
       paste(c("::: {style=\"max-height: 40em; overflow: auto;\"}", "```", rev$text, "```", ":::"), collapse = "\n"))
   } else if (!is.null(rev$note)) {
     paste("**Revised README:**", rev$note)
@@ -58,7 +59,7 @@
   c("#### 1.2 README",
     .tdc_report_items(s12),
     if (!is.null(sec_tbl)) c("**The README against the TU/e template, per section:**",
-                             metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl))),
+                             metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl), escape = TRUE)),
     revised)
 }
 
@@ -70,7 +71,7 @@
   for (i in seq_len(nrow(s2))) {
     out <- c(out, lines[[i]])
     tbl <- file_checks[[s2$item[[i]]]]$table
-    if (!is.null(tbl) && nrow(tbl)) out <- c(out, metacheck::scroll_table(tbl, maxrows = nrow(tbl)))
+    if (!is.null(tbl) && nrow(tbl)) out <- c(out, metacheck::scroll_table(tbl, maxrows = nrow(tbl), escape = TRUE))
     out <- c(out, file_checks[[s2$item[[i]]]]$note)
   }
   out
@@ -102,7 +103,7 @@
                          `Found?` = components$found, Files = components$files,
                          Note = components$note, check.names = FALSE)
   comp_tbl$Group[duplicated(comp_tbl$Group)] <- ""
-  fold("components", metacheck::scroll_table(comp_tbl, maxrows = nrow(comp_tbl)),
+  fold("components", metacheck::scroll_table(comp_tbl, maxrows = nrow(comp_tbl), escape = TRUE),
        # the same count as the summary ("2 of the 13 components"), which
        # leaves out the components marked "not expected"
        sprintf("Show the %d components TU/e lists",
@@ -120,12 +121,12 @@
   revised <- if (!is.null(rev$text)) {
     c("Written by AI from the researcher's README and the package's files; check it before use.",
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
-                                     paste0("`", rev$added, "`", collapse = ", ")),
-      if (!is.null(rev$file)) sprintf("Saved as `%s`.", basename(rev$file)),
+                                     paste(.tdc_inline_code(rev$added), collapse = ", ")),
+      if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
       paste(c("```", rev$text, "```"), collapse = "\n"))
   } else if (!is.null(rev$note)) rev$note
   fold("readme_template",
-       c(if (!is.null(sec_tbl)) metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl)),
+       c(if (!is.null(sec_tbl)) metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl), escape = TRUE),
          if (!is.null(revised)) c("**Revised README**", revised)),
        "Show the README per template section, and a revised README")
 
@@ -135,14 +136,14 @@
     answer <- .tdc_people_result(people)
     checks$found[[hp]] <- paste0(toupper(substr(answer, 1, 1)), substring(answer, 2), ". ", checks$found[[hp]])
     if (length(people$read)) {
-      checks$note[[hp]] <- trimws(paste(checks$note[[hp]], sprintf("Read to decide this: %s.", .tdc_list(people$read, 6))))
+      checks$note[[hp]] <- trimws(paste(checks$note[[hp]], sprintf("Read to decide this: %s.", .tdc_list(.tdc_escape_md_text(people$read), 6))))
     }
   }
   statements <- people$ethics_statements
   if (length(statements)) {
     fold("ethics", c("Ethics statements found by metacheck's ethics_check (a statement is no approval letter):",
                      unlist(lapply(names(statements), function(n) {
-                       sprintf("- In %s: \"%s\"", n, vapply(utils::head(statements[[n]], 3), .tdc_short_quote, character(1), n = 200))
+                       sprintf("- In %s: \"%s\"", .tdc_escape_md_text(n), vapply(utils::head(statements[[n]], 3), .tdc_short_quote, character(1), n = 200))
                      }))),
          "Show the ethics statements found")
   }
@@ -154,7 +155,7 @@
               missing_values = "Show the tables")
   for (id in names(titles)) {
     tbl <- file_checks[[id]]$table
-    if (!is.null(tbl) && nrow(tbl)) fold(id, metacheck::scroll_table(tbl, maxrows = nrow(tbl)), titles[[id]])
+    if (!is.null(tbl) && nrow(tbl)) fold(id, metacheck::scroll_table(tbl, maxrows = nrow(tbl), escape = TRUE), titles[[id]])
   }
   code_report <- file_checks$code_check$note
   if (length(code_report) > 2) fold("code_check", code_report[-c(1, length(code_report))], "Show code_check's report")
@@ -172,24 +173,47 @@
   checks
 }
 
-# Where the package came from: fetched from a link, handed in as a zip, or
-# a folder inside the folder given.
-.tdc_package_note <- function(pkg) {
-  fetched <- pkg$fetched
+# Where the package came from: checked from a link (with download coverage),
+# handed in as a zip, or a folder inside the folder given.
+.tdc_package_note <- function(pkg, acq = NULL) {
+  remote_note <- NULL
+  if (!is.null(acq) && identical(acq$mode, "remote")) {
+    size_txt <- format(structure(acq$total_bytes, class = "object_size"), units = "auto", standard = "SI")
+    if (isTRUE(acq$has_unknown_size) || isTRUE(acq$listing_incomplete)) size_txt <- paste("at least", size_txt)
+    skipped <- unique(c(acq$oversize, acq$failed))
+    skip_txt <- if (length(skipped)) {
+      sprintf(" Not downloaded (too large or unavailable): %s.", .tdc_list(.tdc_inline_code(skipped), 5))
+    } else ""
+    lfs_txt <- if (length(acq$lfs_files)) {
+      sprintf(" Git LFS pointers (not actual file bytes): %s.", .tdc_list(.tdc_inline_code(acq$lfs_files), 5))
+    } else ""
+    cov_txt <- if (isTRUE(acq$listing_incomplete)) {
+      " Only part of the repository could be listed (for example due to API request limits or file-count caps); absence and all-clear checks are marked 'decide by hand'."
+    } else if (acq$n_downloaded == 0L && acq$n_listed > 0L) {
+      " Structure, size, naming and format-extension checks used the repository listing; checks that need file contents are marked 'decide by hand' where relevant."
+    } else if (acq$n_downloaded < acq$n_listed) {
+      " Structure, size, naming and format-extension checks used the full repository listing; checks that read file contents cover the downloaded files."
+    } else ""
+    remote_note <- sprintf("The package was checked from %s (%s file%s listed, %s): %s downloaded for content checks.%s%s%s",
+                           .tdc_inline_code(.tdc_clean_url(acq$url)),
+                           format(acq$n_listed, big.mark = ",", trim = TRUE),
+                           if (acq$n_listed == 1L) "" else "s",
+                           size_txt,
+                           format(acq$n_downloaded, big.mark = ",", trim = TRUE),
+                           skip_txt, lfs_txt, cov_txt)
+  }
   c(
-    if (!is.null(fetched)) sprintf("The package was fetched from %s: %d file%s.%s", fetched$url, fetched$n_files,
-                                   if (fetched$n_files == 1) "" else "s",
-                                   if (length(fetched$not_fetched)) sprintf(" Not fetched (too large, or not available): %s.", .tdc_list(paste0("`", fetched$not_fetched, "`"), 5)) else ""),
+    remote_note,
     if (isTRUE(pkg$zipped)) "The package was handed in as a zip; it was unpacked to check its contents.",
-    if (length(pkg$wrapper)) sprintf("The package is the folder `%s/`.", paste(pkg$wrapper, collapse = "/"))
+    if (length(pkg$wrapper)) sprintf("The package is the folder %s.", .tdc_inline_code(paste0(paste(pkg$wrapper, collapse = "/"), "/")))
   )
 }
 
-.tdc_report <- function(items, components, tree, pkg, rd, people, file_checks) {
+.tdc_report <- function(items, components, tree, pkg, rd, people, file_checks, acq = NULL) {
   items$result <- unname(.tdc_result_words[items$status])
   items$result[items$item == "human_participants"] <- .tdc_people_result(people)
   summary_tbl <- data.frame(Check = items$title, Result = items$result)
-  package_note <- .tdc_package_note(pkg)
+  package_note <- .tdc_package_note(pkg, acq)
   comp_tbl <- data.frame(Group = components$group, Component = components$title,
                          `Found?` = components$found, Files = components$files,
                          Note = components$note, check.names = FALSE)
@@ -200,10 +224,10 @@
   c(
     "This report checks the data package against TU/e's archiving guidelines, the way the RAPS data managers do. Each check below says what is fine and what to fix or improve before archiving.",
     package_note,
-    metacheck::scroll_table(summary_tbl, maxrows = nrow(summary_tbl)),
+    metacheck::scroll_table(summary_tbl, maxrows = nrow(summary_tbl), escape = TRUE),
     "#### 1.1 Components and structure",
     "**Package components** (TU/e's archiving guidelines, Step 1; not every component applies to every study):",
-    metacheck::scroll_table(comp_tbl, maxrows = nrow(comp_tbl)),
+    metacheck::scroll_table(comp_tbl, maxrows = nrow(comp_tbl), escape = TRUE),
     .tdc_report_items(s11),
     tree,
     .tdc_report_readme(items, rd),

@@ -16,7 +16,11 @@
 # README has (from section 1.2); a README section "Data-specific information"
 # counts as the codebook. Returns list(item, table, paths), where `paths`
 # holds every file of each component (by component id), for section 1.3.
-.tdc_check_components <- function(files, readme_sections, rules) {
+.tdc_check_components <- function(files, readme_sections, rules, listing_incomplete = FALSE,
+                                  opaque_archives = character(0)) {
+  opaque_archives <- unique(as.character(opaque_archives))
+  opaque_archives <- opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)]
+  cov_incomplete <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
   base <- tolower(files$name)
   segs <- strsplit(tolower(files$path), "/", fixed = TRUE)
   in_folder <- function(patterns) {
@@ -75,7 +79,7 @@
     status <- if (comp$required == "not_expected" && !found) {
       "na"
     } else if (comp$required == "recommended" && !found) {
-      .tdc_sev(rules, "component-recommended-missing")
+      if (cov_incomplete) "manual" else .tdc_sev(rules, "component-recommended-missing")
     } else if (!found) {
       "not found"
     } else if (length(wrong_format)) {
@@ -86,25 +90,27 @@
     note <- if (length(wrong_format)) {
       sprintf("Asked: %s. In another format: %s.",
               paste(toupper(unlist(comp$formats)), collapse = " or "),
-              .tdc_list(wrong_format, 3))
+              .tdc_list(.tdc_inline_code(wrong_format), 3))
     } else if (comp$required == "not_expected" && !found) {
       "Filled in in the RAPS portal, so it need not be in the package."
     } else if (comp$required == "recommended" && !found) {
-      comp$description
+      if (cov_incomplete) paste(comp$description, "Not all package files could be listed or unpacked, so check locally whether this component is present.")
+      else comp$description
     } else if (!found || length(matched) == 0) {
       if (in_readme) "Described in the README." else ""
     } else ""
     list(row = data.frame(component = comp$id, group = comp$group, title = comp$title,
                           found = if (comp$required == "not_expected" && !found) "not expected"
                                   else if (found) "found" else "not found",
-                          files = if (length(matched)) .tdc_list(matched, 3) else "",
+                          files = if (length(matched)) .tdc_list(.tdc_inline_code(matched), 3) else "",
                           n_files = length(matched), status = status, note = note),
          matched = matched)
   })
   tbl <- do.call(rbind, lapply(rows, `[[`, "row"))
   paths <- stats::setNames(lapply(rows, `[[`, "matched"), tbl$component)
 
-  # Raw data: unmarked while other data exists is manual; no data at all fails.
+  # Raw data: unmarked while other data exists is manual; no data at all fails
+  # (or is manual when the repository listing itself was incomplete).
   raw <- tbl$component == "raw_data"
   any_data <- any(files$data_type %in% "data") ||
     any(tbl$n_files[tbl$component %in% c("processed_data", "analysed_data")] > 0)
@@ -112,6 +118,16 @@
     if (any_data) {
       tbl$status[raw] <- .tdc_sev(rules, "raw-data-unclear")
       tbl$note[raw] <- "No folder or file is marked as raw data, but the package holds other data. Is the raw data included under another name?"
+    } else if (cov_incomplete) {
+      tbl$status[raw] <- "manual"
+      why <- c(
+        if (isTRUE(listing_incomplete)) "the repository listing is incomplete",
+        if (length(opaque_archives)) sprintf("contents of %d archive%s could not be listed completely (%s)",
+                                             length(opaque_archives), if (length(opaque_archives) == 1L) "" else "s",
+                                             .tdc_list(.tdc_inline_code(opaque_archives), 3))
+      )
+      tbl$note[raw] <- sprintf("No data was found in the files listed, but %s; check whether the package holds data.",
+                               paste(why, collapse = " and "))
     } else {
       tbl$status[raw] <- .tdc_sev(rules, "no-data")
       tbl$note[raw] <- "The package holds no data at all. RAPS archives the data behind a paper."
@@ -134,7 +150,7 @@
 # Folder depth: TU/e recommends at most `max_depth` folder levels; a file at a
 # deeper level, or an empty folder that deep, is too deep. Junk folders do not
 # count (they are not in `files` or `folders`), nor do files inside zips.
-.tdc_check_depth <- function(files, folders, rules) {
+.tdc_check_depth <- function(files, folders, rules, listing_incomplete = FALSE) {
   lim <- rules$limits
   max_depth <- lim$max_depth
   depth <- .tdc_depth(files$path)
@@ -145,6 +161,12 @@
   deep_empty <- folders[!has_file & folder_depth > max_depth]
   n_deep <- sum(deep)
   if (n_deep == 0 && length(deep_empty) == 0) {
+    if (isTRUE(listing_incomplete)) {
+      return(.tdc_item("folder_depth", "1.1", "Folder depth (up to 3 levels)", "manual",
+                       sprintf("No listed file lies more than %d folder levels deep (deepest listed: %d), but the repository listing is incomplete.",
+                               max_depth, if (length(depth)) max(depth) else 0),
+                       "Check the full repository locally to verify folder depth."))
+    }
     return(.tdc_item("folder_depth", "1.1", "Folder depth (up to 3 levels)", "pass",
                      sprintf("No file lies more than %d folder levels deep (deepest: %d).",
                              max_depth, if (length(depth)) max(depth) else 0)))
@@ -155,7 +177,7 @@
   if (length(counts)) counts <- counts[order(names(counts))]
   listed <- utils::head(names(counts), lim$max_folders_listed)
   more <- length(counts) - length(listed)
-  folder_txt <- paste0("`", listed, "/` (", format(as.integer(counts[listed]), big.mark = ",", trim = TRUE),
+  folder_txt <- paste0(.tdc_inline_code(paste0(listed, "/")), " (", format(as.integer(counts[listed]), big.mark = ",", trim = TRUE),
                        " file", ifelse(counts[listed] == 1, "", "s"), ")")
   found <- c(
     if (n_deep) sprintf("%s file%s lie%s %s folder levels deep.",
@@ -164,7 +186,7 @@
                         paste(sort(unique(depth[deep])), collapse = " or ")),
     if (n_deep) sprintf("The folders with these files: %s%s.", paste(folder_txt, collapse = ", "),
                         if (more > 0) sprintf(", … and %d more folder%s", more, if (more == 1) "" else "s") else ""),
-    if (length(deep_empty)) sprintf("Empty folders that deep: %s.", .tdc_list(paste0("`", deep_empty, "/`"), lim$max_folders_listed))
+    if (length(deep_empty)) sprintf("Empty folders that deep: %s.", .tdc_list(.tdc_inline_code(paste0(deep_empty, "/")), lim$max_folders_listed))
   )
   .tdc_item("folder_depth", "1.1", "Folder depth (up to 3 levels)",
             .tdc_sev(rules, "too-deep"), found,
@@ -189,7 +211,7 @@
 # Component-level organisation: do the top folders follow one of TU/e's
 # example layouts (numbered component folders; one folder per figure) or
 # folders by component? And are data or code files lying loose at the top?
-.tdc_check_layout <- function(files, folders, rules) {
+.tdc_check_layout <- function(files, folders, rules, listing_incomplete = FALSE) {
   lim <- rules$limits
   top_folders <- folders[!grepl("/", folders)]
   top_files <- files[!grepl("/", files$path), , drop = FALSE]
@@ -197,6 +219,13 @@
 
   if (length(top_folders) == 0) {
     ok <- nrow(files) <= lim$flat_max_files
+    if (ok && isTRUE(listing_incomplete)) {
+      return(.tdc_item(
+        "folder_layout", "1.1", "Component-level organisation", "manual",
+        sprintf("The listed files have no folders and only %d listed file%s, but the repository listing is incomplete.",
+                nrow(files), if (nrow(files) == 1) "" else "s"),
+        "Check the full repository locally to verify its folder organisation."))
+    }
     return(.tdc_item(
       "folder_layout", "1.1", "Component-level organisation",
       if (ok) "pass" else .tdc_sev(rules, "layout-none"),
@@ -226,8 +255,8 @@
     best <- fits[ok][[which.max(vapply(fits[ok], function(f) f$coverage, numeric(1)))]]
     status <- "pass"
     found <- sprintf("The top folders follow %s: %s.", sub("^TU/e package: ", "TU/e's example layout, ", best$title),
-                     paste0("`", top_folders, "`", collapse = ", "))
-    if (length(best$unmatched)) found <- paste(found, sprintf("Not part of it: %s.", paste0("`", best$unmatched, "`", collapse = ", ")))
+                     paste(.tdc_inline_code(top_folders), collapse = ", "))
+    if (length(best$unmatched)) found <- paste(found, sprintf("Not part of it: %s.", paste(.tdc_inline_code(best$unmatched), collapse = ", ")))
     todo <- NULL
   } else {
     status <- .tdc_sev(rules, "layout-none")
@@ -235,7 +264,7 @@
     todo <- .tdc_layout_todo
     found <- sprintf("The top folder%s %s %s not %s component folder%s.",
                       if (length(not_comp) == 1) "" else "s",
-                      paste0("`", not_comp, "`", collapse = ", "),
+                      paste(.tdc_inline_code(not_comp), collapse = ", "),
                       if (length(not_comp) == 1) "is" else "are",
                       if (length(not_comp) == 1) "a" else "",
                       if (length(not_comp) == 1) "" else "s")
@@ -243,8 +272,13 @@
   if (length(loose)) {
     status <- .tdc_worst(c(status, .tdc_sev(rules, "loose-files-top")))
     found <- paste(found, sprintf("Data or code files lie loose at the top: %s.",
-                                  .tdc_list(paste0("`", loose, "`"), 5)))
+                                  .tdc_list(.tdc_inline_code(loose), 5)))
     todo <- c(todo, "Move the loose data and code files into the component folders.")
+  }
+  if (status == "pass" && isTRUE(listing_incomplete)) {
+    status <- "manual"
+    found <- paste(found, "The repository listing is incomplete, so other folders or loose files may exist.")
+    todo <- c(todo, "Check the full repository locally to verify its folder organisation.")
   }
   .tdc_item("folder_layout", "1.1", "Component-level organisation", status, found, todo)
 }
@@ -252,7 +286,7 @@
 # File classification: every file as data, code, documentation (readme,
 # codebook, supplemental, licence), materials, output or unknown, as
 # metacheck's classifier (through repo_check) gives it.
-.tdc_check_classification <- function(files, rules) {
+.tdc_check_classification <- function(files, rules, listing_incomplete = FALSE) {
   type <- ifelse(is.na(files$data_type) | !nzchar(files$data_type), "unknown", files$data_type)
   levels <- c("data", "code", "documentation", "materials", "output", "unknown")
   counts <- table(factor(type, levels))
@@ -269,7 +303,8 @@
     }
     if (t == "unknown") {
       e <- table(ifelse(nzchar(files$ext[type == "unknown"]), paste0(".", files$ext[type == "unknown"]), "no extension"))
-      txt <- sprintf("%s (%s)", txt, paste(sprintf("%s %s", fmt(e), names(e)), collapse = ", "))
+      enm <- ifelse(names(e) == "no extension", "no extension", .tdc_inline_code(names(e)))
+      txt <- sprintf("%s (%s)", txt, paste(sprintf("%s %s", fmt(e), enm), collapse = ", "))
     }
     txt
   }, character(1))
@@ -278,19 +313,44 @@
   if (n_unknown) {
     found <- paste(found, sprintf("%s file%s could not be classified.",
                                   fmt(n_unknown), if (n_unknown == 1) "" else "s"))
+  } else if (isTRUE(listing_incomplete)) {
+    found <- paste(found, "The repository listing is incomplete, so other files may exist that were not classified.")
   }
-  .tdc_item("file_classification", "1.1", "File classification",
-            if (n_unknown) .tdc_sev(rules, "files-unclassified") else "pass", found,
-            if (n_unknown) sprintf("Describe %s in the README.", if (n_unknown == 1) "this file" else "these files"))
+  status <- if (n_unknown) .tdc_sev(rules, "files-unclassified") else if (isTRUE(listing_incomplete)) "manual" else "pass"
+  todo <- if (n_unknown) {
+    sprintf("Describe %s in the README.", if (n_unknown == 1) "this file" else "these files")
+  } else if (isTRUE(listing_incomplete)) {
+    "Check the full repository locally to verify all files are classified."
+  }
+  .tdc_item("file_classification", "1.1", "File classification", status, found, todo)
 }
 
-# Package size: over 2 TB, consult a RAPS data manager first.
-.tdc_check_size <- function(files, rules) {
-  total <- sum(as.numeric(files$size), na.rm = TRUE)
+# Package size: over 2 TB, consult a RAPS data manager first. When file sizes
+# are missing (NA) or the listing is incomplete, report a lower bound of known
+# stored sizes and mark manual unless the known stored bytes already exceed 2 TB.
+.tdc_check_size <- function(files, rules, listing_incomplete = FALSE) {
+  sz <- .tdc_size_info(files)
+  total <- sz$bytes
   over <- total > rules$limits$max_package_bytes
   size_txt <- format(structure(total, class = "object_size"), units = "auto", standard = "SI")
-  .tdc_item("package_size", "1.1", "Package size",
-            if (over) .tdc_sev(rules, "package-too-large") else "pass",
-            sprintf("The package holds %s.", size_txt),
-            if (over) "Consult a RAPS data manager (rdi-lab@tue.nl) before archiving: the package is over 2 TB.")
+  uncertain <- isTRUE(sz$unknown) || isTRUE(listing_incomplete)
+  unpacked_note <- if (isTRUE(sz$unknown) && (sz$unpacked_unknown_bytes %||% 0) > 0) {
+    unp_txt <- format(structure(sz$unpacked_unknown_bytes, class = "object_size"), units = "auto", standard = "SI")
+    sprintf(" Unpacked members of archives without a reported stored size total %s.", unp_txt)
+  } else ""
+  if (over) {
+    return(.tdc_item("package_size", "1.1", "Package size",
+                     .tdc_sev(rules, "package-too-large"),
+                     sprintf("The package holds %s%s.%s", if (uncertain) "at least " else "", size_txt, unpacked_note),
+                     "Consult a RAPS data manager (rdi-lab@tue.nl) before archiving: the package is over 2 TB."))
+  }
+  if (uncertain) {
+    why <- c(if (isTRUE(sz$unknown)) sprintf("sizes were not reported for %d file%s/archive%s", sz$n_unknown,
+                                             if (sz$n_unknown == 1L) "" else "s", if (sz$n_unknown == 1L) "" else "s"),
+             if (isTRUE(listing_incomplete)) "the repository listing is incomplete")
+    return(.tdc_item("package_size", "1.1", "Package size", "manual",
+                     sprintf("The package holds at least %s (%s).%s", size_txt, paste(why, collapse = " and "), unpacked_note),
+                     "Verify the full package size locally; if it is over 2 TB, consult a RAPS data manager (rdi-lab@tue.nl)."))
+  }
+  .tdc_item("package_size", "1.1", "Package size", "pass", sprintf("The package holds %s.", size_txt))
 }

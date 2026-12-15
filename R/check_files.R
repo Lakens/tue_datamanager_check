@@ -10,23 +10,94 @@
 # "<zip path>/<member>", name, ext, location NA, plus `zip` (the zip's local
 # path) and `member` (the name inside it). Folders and junk files inside are
 # left out.
-.tdc_zip_members <- function(files) {
+.tdc_zip_members <- function(files, extra_zips = NULL) {
   none <- data.frame(path = character(0), name = character(0), ext = character(0),
-                     data_type = character(0), location = character(0),
-                     zip = character(0), member = character(0))
-  zips <- files[files$ext == "zip" & !is.na(files$location) & file.exists(files$location), , drop = FALSE]
+                     data_type = character(0), doc_role = character(0), size = numeric(0),
+                     location = character(0), repo_url = character(0),
+                     zip = character(0), member = character(0), container = character(0))
+  attr(none, "listed_zips") <- character(0)
+  attr(none, "unreadable_zips") <- character(0)
+  zips <- files[files$ext == "zip" & .tdc_has_local(files$location), intersect(c("path", "location", "repo_url"), names(files)), drop = FALSE]
+  if (!"repo_url" %in% names(zips)) zips$repo_url <- rep(NA_character_, nrow(zips))
+  if (is.data.frame(extra_zips) && nrow(extra_zips) && all(c("path", "location") %in% names(extra_zips))) {
+    ez <- extra_zips[.tdc_has_local(extra_zips$location), intersect(c("path", "location", "repo_url"), names(extra_zips)), drop = FALSE]
+    if (!"repo_url" %in% names(ez)) ez$repo_url <- rep(NA_character_, nrow(ez))
+    if (nrow(ez)) zips <- rbind(zips, ez[, c("path", "location", "repo_url"), drop = FALSE])
+  }
+  if (nrow(zips)) {
+    zkey <- paste(ifelse(is.na(zips$repo_url), "", zips$repo_url), zips$path, sep = "\r")
+    zips <- zips[!duplicated(zkey), , drop = FALSE]
+  }
+  if (!nrow(zips)) return(none)
+  listed_zips <- character(0)
+  unreadable_zips <- character(0)
+  mc_ns <- asNamespace("metacheck")
+  has_cls <- exists("data_classify_files", envir = mc_ns, inherits = FALSE)
+  has_role <- exists(".data_doc_role", envir = mc_ns, inherits = FALSE)
   rows <- lapply(seq_len(nrow(zips)), function(i) {
-    lst <- tryCatch(utils::unzip(zips$location[[i]], list = TRUE), error = function(e) NULL)
-    if (is.null(lst) || !nrow(lst)) return(NULL)
-    m <- lst$Name[!grepl("/$", lst$Name)]
-    m <- m[!metacheck:::.is_useless_file(m) & !grepl("(^|/)__MACOSX/", m)]
-    if (!length(m)) return(NULL)
-    data.frame(path = paste0(zips$path[[i]], "/", m), name = basename(m),
-               ext = tolower(tools::file_ext(m)), data_type = NA_character_,
-               location = NA_character_, zip = zips$location[[i]], member = m)
+    warns <- character(0)
+    lst <- tryCatch(
+      withCallingHandlers(
+        utils::unzip(zips$location[[i]], list = TRUE),
+        warning = function(w) {
+          warns <<- c(warns, conditionMessage(w))
+          invokeRestart("muffleWarning")
+        }
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(lst) || !is.data.frame(lst) || length(warns)) {
+      unreadable_zips <<- c(unreadable_zips, zips$path[[i]])
+      return(NULL)
+    }
+    listed_zips <<- c(listed_zips, zips$path[[i]])
+    if (!nrow(lst)) return(NULL)
+    keep <- !grepl("/$", lst$Name) &
+      !metacheck:::.is_useless_file(lst$Name) &
+      !grepl("(^|/)__MACOSX/", lst$Name)
+    if (!any(keep)) return(NULL)
+    m <- lst$Name[keep]
+    sz <- if ("Length" %in% names(lst)) suppressWarnings(as.numeric(lst$Length[keep])) else rep(NA_real_, length(m))
+    p <- paste0(zips$path[[i]], "/", m)
+    nm <- basename(m)
+    dt <- if (has_cls) {
+      tryCatch(get("data_classify_files", envir = mc_ns, inherits = FALSE)(nm, p),
+               error = function(e) rep(NA_character_, length(nm)))
+    } else rep(NA_character_, length(nm))
+    dr <- if (has_role) {
+      tryCatch(get(".data_doc_role", envir = mc_ns, inherits = FALSE)(nm, dt),
+               error = function(e) rep(NA_character_, length(nm)))
+    } else rep(NA_character_, length(nm))
+    data.frame(path = p, name = nm,
+               ext = tolower(tools::file_ext(m)), data_type = as.character(dt),
+               doc_role = as.character(dr), size = sz,
+               location = rep(NA_character_, length(m)),
+               repo_url = rep(as.character(zips$repo_url[[i]]), length(m)),
+               zip = rep(zips$location[[i]], length(m)), member = m,
+               container = rep(zips$path[[i]], length(m)))
   })
   rows <- Filter(Negate(is.null), rows)
-  if (!length(rows)) none else do.call(rbind, rows)
+  res <- if (!length(rows)) none else do.call(rbind, rows)
+  attr(res, "listed_zips") <- unique(listed_zips)
+  attr(res, "unreadable_zips") <- unique(unreadable_zips)
+  res
+}
+
+# Archive containers whose contents could not be listed completely (unexpanded
+# non-zip or remote archives, unreadable local zips, or remote archives expanded
+# only through data_check's filtered extractor without a full zip listing).
+.tdc_opaque_archives <- function(listed_files, files, members) {
+  listed_zips <- attr(members, "listed_zips") %||% character(0)
+  unreadable_zips <- attr(members, "unreadable_zips") %||% character(0)
+  partial_exp <- attr(files, "partially_expanded_archives") %||% character(0)
+  still_opaque <- if (nrow(files)) {
+    is_op <- files$ext %in% .tdc_archive_exts & (is.na(files$archive_url) | !nzchar(files$archive_url))
+    files$path[is_op]
+  } else character(0)
+  out <- unique(c(setdiff(still_opaque, listed_zips),
+                  unreadable_zips,
+                  setdiff(partial_exp, listed_zips)))
+  out[!is.na(out) & nzchar(out)]
 }
 
 # A local copy of a file to look inside: its own location, or a zip member
@@ -95,11 +166,33 @@
 .tdc_format_findings <- function(files, members, rules) {
   cols <- c("path", "name", "ext", "data_type", "location")
   all <- files[nzchar(files$ext) & !files$ext %in% .tdc_archive_exts, cols, drop = FALSE]
+  all$repo_url <- if ("repo_url" %in% names(files)) as.character(files$repo_url[nzchar(files$ext) & !files$ext %in% .tdc_archive_exts]) else rep(NA_character_, nrow(all))
   all$zip <- rep(NA_character_, nrow(all))
   all$member <- rep(NA_character_, nrow(all))
   if (nrow(members)) {
-    all <- rbind(all, members[nzchar(members$ext) & !members$ext %in% .tdc_archive_exts,
-                              c(cols, "zip", "member"), drop = FALSE])
+    keep_m <- nzchar(members$ext) & !members$ext %in% .tdc_archive_exts
+    m_sub <- members[keep_m, c(cols, "zip", "member"), drop = FALSE]
+    m_sub$repo_url <- if ("repo_url" %in% names(members)) as.character(members$repo_url[keep_m]) else rep(NA_character_, nrow(m_sub))
+    if (nrow(m_sub)) {
+      # Attach zip/member onto already-present expanded rows missing a local copy,
+      # matching on (repo_url, path) when repo_url is known on both sides so
+      # same-path files across distinct repositories never collide.
+      if (nrow(all)) {
+        dup <- .tdc_match_file_rows(m_sub, all)
+        has_dup <- !is.na(dup)
+        if (any(has_dup)) {
+          idx_a <- dup[has_dup]
+          idx_m <- which(has_dup)
+          need_zip <- !.tdc_has_local(all$location[idx_a])
+          if (any(need_zip)) {
+            all$zip[idx_a[need_zip]] <- m_sub$zip[idx_m[need_zip]]
+            all$member[idx_a[need_zip]] <- m_sub$member[idx_m[need_zip]]
+          }
+        }
+        m_sub <- m_sub[!has_dup, , drop = FALSE]
+      }
+      if (nrow(m_sub)) all <- rbind(all, m_sub[, names(all), drop = FALSE])
+    }
   }
   if (!nrow(all)) {
     return(data.frame(path = character(0), ext = character(0), label = character(0),
@@ -121,7 +214,7 @@
     }
     if (is.null(fmt$requires)) return(c(fmt$label, "pass", ""))
     met <- .tdc_requirement_met(fmt$requires, .tdc_local_copy(f))
-    if (is.na(met)) return(c(fmt$label, "pass", "Not checked inside: the file was not downloaded."))
+    if (is.na(met)) return(c(fmt$label, "manual", "Not checked inside: the file was not downloaded. Check it locally."))
     if (met) return(c(fmt$label, "pass", ""))
     c(fmt$unmet_label, .tdc_sev(rules, "format-requirement-unmet"), sprintf("Save it as %s.", fmt$alternative))
   })
@@ -131,10 +224,24 @@
 
 # The checklist row and the report table (one row per extension and result:
 # Extension | Files | Result | What to do, with the first 3 file names).
-.tdc_check_formats <- function(files, members, rules) {
+.tdc_check_formats <- function(files, members, rules, listing_incomplete = FALSE, opaque_archives = character(0)) {
   fnd <- .tdc_format_findings(files, members, rules)
   title <- "File formats"
+  opaque_archives <- unique(opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)])
+  incomplete_cov <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
+  cov_notes <- c(
+    if (length(opaque_archives)) sprintf("Contents of %d archive%s could not be listed completely: %s.",
+                                         length(opaque_archives), if (length(opaque_archives) == 1L) "" else "s",
+                                         .tdc_list(.tdc_inline_code(opaque_archives), 5)),
+    if (isTRUE(listing_incomplete)) "The repository listing is incomplete, so other files may exist."
+  )
   if (!nrow(fnd)) {
+    if (incomplete_cov) {
+      return(list(item = .tdc_item("formats", "2", title, "manual",
+                                   c("No files with an extension were listed outside uninspected archives.", cov_notes),
+                                   "Check the full unpacked package locally against TU/e's preferred formats."),
+                  table = NULL, findings = fnd))
+    }
     return(list(item = .tdc_item("formats", "2", title, "na", "The package has no files with an extension."),
                 table = NULL, findings = fnd))
   }
@@ -143,7 +250,7 @@
   tbl <- do.call(rbind, lapply(groups, function(g) {
     data.frame(Extension = paste0(".", g$ext[[1]]), Format = g$label[[1]],
                Files = sprintf("%s: %s", format(nrow(g), big.mark = ","),
-                               .tdc_list(paste0("`", g$path, "`"), 3)),
+                               .tdc_list(.tdc_inline_code(g$path), 3)),
                Result = .tdc_result_words[[g$status[[1]]]], status = g$status[[1]],
                `What to do` = g$todo[[1]], check.names = FALSE)
   }))
@@ -153,21 +260,32 @@
   n_ext <- length(unique(fnd$ext))
   in_zip <- if (nrow(members)) sprintf(" (%s inside zips)", format(nrow(members), big.mark = ",")) else ""
   # per result: "9 `.npy`, 6 `.pdf`"; and what to do, per advice: "`.npy`, `.npz`: Convert ..."
-  by_ext <- function(status) {
-    f <- fnd[fnd$status == status, , drop = FALSE]
+  by_ext_sub <- function(f) {
     k <- table(factor(f$ext, unique(f$ext)))
-    paste(sprintf("%s `.%s`", format(as.integer(k), big.mark = ",", trim = TRUE), names(k)), collapse = ", ")
+    paste(sprintf("%s %s", format(as.integer(k), big.mark = ",", trim = TRUE),
+                  .tdc_inline_code(paste0(".", names(k)))), collapse = ", ")
   }
   flagged <- tbl[tbl$status %in% c("warn", "manual") & nzchar(tbl$`What to do`), , drop = FALSE]
   advice <- split(flagged$Extension, factor(flagged$`What to do`, unique(flagged$`What to do`)))
-  todo <- sprintf("%s: %s", vapply(advice, function(e) paste0("`", unique(e), "`", collapse = ", "), character(1)), names(advice))
+  todo <- sprintf("%s: %s", vapply(advice, function(e) paste(.tdc_inline_code(unique(e)), collapse = ", "), character(1)), names(advice))
+  f_warn <- fnd[fnd$status == "warn", , drop = FALSE]
+  f_unlisted <- fnd[fnd$status == "manual" & fnd$label == "Not on TU/e's list", , drop = FALSE]
+  f_uninspected <- fnd[fnd$status == "manual" & fnd$label != "Not on TU/e's list", , drop = FALSE]
+  status <- .tdc_worst(fnd$status)
+  if (status == "pass" && incomplete_cov) {
+    status <- "manual"
+    todo <- c(todo, "Check the remaining files locally against TU/e's preferred formats.")
+  }
   if (length(todo) > 1) todo <- paste0("- ", todo)
   found <- c(sprintf("%s files%s in %d formats were checked against TU/e's preferred formats.",
                      format(nrow(fnd), big.mark = ","), in_zip, n_ext),
-             if (n[["warn"]]) sprintf("- %s in a format to improve: %s.", format(n[["warn"]], big.mark = ","), by_ext("warn")),
-             if (n[["manual"]]) sprintf("- %s in a format not on TU/e's list, to decide by hand: %s.", format(n[["manual"]], big.mark = ","), by_ext("manual")),
-             if (!n[["warn"]] && !n[["manual"]]) "All are in preferred or open formats.")
-  list(item = .tdc_item("formats", "2", title, .tdc_worst(fnd$status), found, todo),
+             if (nrow(f_warn)) sprintf("- %s in a format to improve: %s.", format(nrow(f_warn), big.mark = ","), by_ext_sub(f_warn)),
+             if (nrow(f_unlisted)) sprintf("- %s in a format not on TU/e's list, to decide by hand: %s.", format(nrow(f_unlisted), big.mark = ","), by_ext_sub(f_unlisted)),
+             if (nrow(f_uninspected)) sprintf("- %s could not be inspected inside (not downloaded), to decide by hand: %s.", format(nrow(f_uninspected), big.mark = ","), by_ext_sub(f_uninspected)),
+             if (!nrow(f_warn) && !nrow(f_unlisted) && !nrow(f_uninspected) && !incomplete_cov) "All are in preferred or open formats.",
+             if (!nrow(f_warn) && !nrow(f_unlisted) && !nrow(f_uninspected) && incomplete_cov) "All listed files are in preferred or open formats, but not all package files could be checked.",
+             cov_notes)
+  list(item = .tdc_item("formats", "2", title, status, found, todo),
        table = tbl[, setdiff(names(tbl), "status")], findings = fnd)
 }
 
@@ -202,7 +320,7 @@
 # A space or a forbidden character fails; any other character metacheck's
 # naming check flags (outside letters, digits, "_", "-" and "."; accented
 # letters among them) is a warn.
-.tdc_check_name_characters <- function(files, folders, rules) {
+.tdc_check_name_characters <- function(files, folders, rules, listing_incomplete = FALSE) {
   nm <- .tdc_names(files, folders)
   title <- "No spaces or special characters in names"
   rows <- lapply(seq_len(nrow(nm)), function(i) {
@@ -214,9 +332,9 @@
     other <- setdiff(chars, forbidden)
     problems <- c(if ("spaces" %in% flagged) "a space",
                   if (length(forbidden)) sprintf("forbidden character%s %s", if (length(forbidden) > 1) "s" else "",
-                                                 paste0("`", forbidden, "`", collapse = " ")),
+                                                 paste(.tdc_inline_code(forbidden), collapse = " ")),
                   if (length(other)) sprintf("other special character%s %s", if (length(other) > 1) "s" else "",
-                                             paste0("`", other, "`", collapse = " ")))
+                                             paste(.tdc_inline_code(other), collapse = " ")))
     status <- .tdc_worst(c(if ("spaces" %in% flagged) .tdc_sev(rules, "name-spaces"),
                            if (length(forbidden)) .tdc_sev(rules, "name-special-characters"),
                            if (length(other)) .tdc_sev(rules, "name-other-characters")))
@@ -224,6 +342,13 @@
   })
   fnd <- do.call(rbind, Filter(Negate(is.null), rows))
   if (is.null(fnd)) {
+    if (isTRUE(listing_incomplete)) {
+      return(list(item = .tdc_item("name_characters", "2", title, "manual",
+                                   sprintf("None of the %s listed file and folder names has a space or a special character, but the repository listing is incomplete.",
+                                           format(nrow(nm), big.mark = ",")),
+                                   "Check the full repository locally for spaces or special characters in names."),
+                  table = NULL, findings = fnd))
+    }
     return(list(item = .tdc_item("name_characters", "2", title, "pass",
                                  sprintf("None of the %s file and folder names has a space or a special character.",
                                          format(nrow(nm), big.mark = ","))),
@@ -236,7 +361,7 @@
              if (n_warn) sprintf("%s name%s with another special character (such as an accented letter or a bracket).",
                                  format(n_warn, big.mark = ","), if (n_warn == 1) "" else "s"))
   todo <- "Use only letters, digits, underscores and dashes, for example `raw_data` instead of `Raw data`."
-  tbl <- data.frame(Name = paste0("`", fnd$path, "`"), Problem = fnd$problem,
+  tbl <- data.frame(Name = .tdc_inline_code(fnd$path), Problem = fnd$problem,
                     Result = unname(.tdc_result_words[fnd$status]))
   list(item = .tdc_item("name_characters", "2", title, .tdc_worst(fnd$status), found, todo),
        table = tbl, findings = fnd)
@@ -272,7 +397,7 @@
 # Dates not as YYYY-MM-DD (file and folder names), numbered files without
 # leading zeros (metacheck's padding check), and folders whose names mix
 # naming styles: each a warn.
-.tdc_check_name_conventions <- function(files, folders, rules) {
+.tdc_check_name_conventions <- function(files, folders, rules, listing_incomplete = FALSE) {
   nm <- .tdc_names(files, folders)
   title <- "Naming conventions (dates, numbering, one style per folder)"
   # dates
@@ -280,8 +405,8 @@
     for (k in names(.tdc_date_patterns)) {
       m <- regmatches(n, regexpr(.tdc_date_patterns[[k]], n, perl = TRUE))
       if (length(m)) {
-        return(if (k == "placeholder") sprintf("date placeholder `%s`; write YYYY-MM-DD", m)
-               else sprintf("date `%s` written as %s; write YYYY-MM-DD", m, k))
+        return(if (k == "placeholder") sprintf("date placeholder %s; write YYYY-MM-DD", .tdc_inline_code(m))
+               else sprintf("date %s written as %s; write YYYY-MM-DD", .tdc_inline_code(m), k))
       }
     }
     NA_character_
@@ -304,10 +429,10 @@
       nm$name[idx][vapply(styles[idx], function(x) s %in% x, logical(1))][[1]]
     }, character(1)))
     problem <- if (length(examples) == 1) {
-      sprintf("`%s` mixes %s", examples, paste(used, collapse = " and "))
+      sprintf("%s mixes %s", .tdc_inline_code(examples), paste(used, collapse = " and "))
     } else {
       sprintf("names mix %s (for example %s)", paste(used, collapse = ", "),
-              paste0("`", examples, "`", collapse = ", "))
+              paste(.tdc_inline_code(examples), collapse = ", "))
     }
     data.frame(path = if (nzchar(parent[idx[[1]]])) paste0(parent[idx[[1]]], "/") else "(top of the package)",
                problem = problem, status = .tdc_sev(rules, "name-style-mixed"))
@@ -315,6 +440,12 @@
   if (!is.null(mixed)) rownames(mixed) <- NULL
   fnd <- rbind(dates, pad, mixed)
   if (is.null(fnd) || !nrow(fnd)) {
+    if (isTRUE(listing_incomplete)) {
+      return(list(item = .tdc_item("name_conventions", "2", title, "manual",
+                                   "All listed names follow the naming conventions, but the repository listing is incomplete.",
+                                   "Check the full repository locally for naming conventions."),
+                  table = NULL, findings = fnd))
+    }
     return(list(item = .tdc_item("name_conventions", "2", title, "pass",
                                  "Dates are written as YYYY-MM-DD, numbered files have leading zeros, and each folder uses one naming style."),
                 table = NULL, findings = fnd))
@@ -326,7 +457,7 @@
   todo <- c(if (nrow(dates)) "Write dates as YYYY-MM-DD.",
             if (nrow(pad)) "Number files with leading zeros (01, 02, ..., 10).",
             if (n_mixed) "Use one naming style per folder.")
-  shown <- ifelse(fnd$path == "(top of the package)", fnd$path, paste0("`", fnd$path, "`"))
+  shown <- ifelse(fnd$path == "(top of the package)", fnd$path, .tdc_inline_code(fnd$path))
   tbl <- data.frame(`Name or folder` = shown, Problem = fnd$problem,
                     Result = unname(.tdc_result_words[fnd$status]), check.names = FALSE)
   list(item = .tdc_item("name_conventions", "2", title, .tdc_worst(fnd$status), found, todo),
@@ -376,8 +507,9 @@
                                         status = .tdc_sev(rules, "personal-data"))
   }
   pats <- c(rules$personal$value_patterns, rules$personal$tue_id_patterns)
-  for (file in names(dc$previews)) {
-    df <- dc$previews[[file]]
+  previews <- dc[["previews"]] %||% list()
+  for (file in names(previews)) {
+    df <- previews[[file]]
     if (!is.data.frame(df)) next
     for (col in names(df)) {
       for (p in pats) {
@@ -401,9 +533,31 @@
   res
 }
 
-.tdc_check_personal_data <- function(pd, n_tables) {
+.tdc_check_personal_data <- function(pd, n_tables, acq = NULL) {
   title <- "No personal data"
+  dc_failed <- isTRUE(!is.null(acq) && isTRUE(acq$dc_failed))
+  n_miss <- if (!is.null(acq)) acq$n_data_missing %||% 0L else 0L
+  n_list <- if (!is.null(acq)) acq$n_data_listed %||% n_tables else n_tables
+  partial_prev <- if (!is.null(acq)) length(acq$previews_partial %||% character(0)) else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
   if (!nrow(pd)) {
+    if (dc_failed || n_miss > 0L || partial_prev > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      reasons <- c(
+        if (dc_failed) "metacheck's data_check could not complete",
+        if (!dc_failed && n_miss > 0L) sprintf("%d of %d data file%s could not be downloaded or read", n_miss, n_list, if (n_list == 1) "" else "s"),
+        if (partial_prev > 0L) sprintf("%d large table%s %s read only in part", partial_prev, if (partial_prev == 1L) "" else "s", if (partial_prev == 1L) "was" else "were"),
+        if (length(opaque_arch) > 0L) sprintf("contents of %d archive%s could not be listed completely (%s)",
+                                              length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                                              .tdc_list(.tdc_inline_code(opaque_arch), 3)),
+        if (incomplete_list) "the repository listing is incomplete"
+      )
+      return(list(item = .tdc_item("personal_data", "2", title, "manual",
+                                   sprintf("No personal data was found in the %d table%s read, but %s.",
+                                           n_tables, if (n_tables == 1) "" else "s", paste(reasons, collapse = "; ")),
+                                   "Check the remaining files for personal data locally."),
+                  table = NULL, findings = pd))
+    }
     return(list(item = .tdc_item("personal_data", "2", title, "pass",
                                  sprintf("No personal data was found in the %d table%s read, and no file is named as a pseudonymisation key.",
                                          n_tables, if (n_tables == 1) "" else "s"),
@@ -415,19 +569,27 @@
   n_cols <- nrow(unique(cols[c("path", "column")]))
   found <- c(if (n_cols) sprintf("%d column%s may hold personal data (see the table).", n_cols, if (n_cols == 1) "" else "s"),
              if (length(keys)) sprintf("%s look%s like a pseudonymisation key.",
-                                       .tdc_list(paste0("`", keys, "`"), 5), if (length(keys) == 1) "s" else ""))
+                                       .tdc_list(.tdc_inline_code(keys), 5), if (length(keys) == 1) "s" else ""))
   todo <- c(if (n_cols) "Remove direct identifiers or replace them by pseudonyms before archiving, as TU/e's de-identification guidelines describe.",
             if (length(keys)) "Never archive a pseudonymisation key with the data: keep keys encrypted and apart from the data, and delete them when they are no longer needed.")
   # one row per column (or key file), with everything found in it
   key <- paste(pd$path, pd$column, sep = "\r")
   tbl <- do.call(rbind, lapply(split(pd, factor(key, unique(key))), function(g) {
-    data.frame(File = paste0("`", g$path[[1]], "`"),
-               Column = if (nzchar(g$column[[1]])) paste0("`", g$column[[1]], "`") else "",
+    data.frame(File = .tdc_inline_code(g$path[[1]]),
+               Column = if (nzchar(g$column[[1]])) .tdc_inline_code(g$column[[1]]) else "",
                `What was found` = paste(unique(g$kind), collapse = "; "),
                Result = .tdc_result_words[[.tdc_worst(g$status)]], check.names = FALSE)
   }))
   rownames(tbl) <- NULL
-  list(item = .tdc_item("personal_data", "2", title, .tdc_worst(pd$status), found, todo),
+  note <- c(
+    if (dc_failed) "metacheck's data_check could not complete, so data tables could not be checked for personal data.",
+    if (!dc_failed && n_miss > 0L) sprintf("%d of %d data file%s could not be downloaded or read and %s not checked for personal data.",
+                                           n_miss, n_list, if (n_list == 1) "" else "s", if (n_miss == 1) "was" else "were"),
+    if (length(opaque_arch) > 0L) sprintf("Contents of %d archive%s could not be listed completely (%s).",
+                                          length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                                          .tdc_list(.tdc_inline_code(opaque_arch), 3))
+  )
+  list(item = .tdc_item("personal_data", "2", title, .tdc_worst(pd$status), found, todo, note = if (length(note)) note else NULL),
        table = tbl, findings = pd)
 }
 
@@ -475,7 +637,7 @@
   # any other path, on Linux (/tmp/x/a.csv) or Windows (C:\Users\x\a.csv)
   reason <- gsub("'?(?:[A-Za-z]:)?[\\\\/][^ ']*[\\\\/]([^\\\\/ ']+)'?", "\\1", reason, perl = TRUE)
   reason <- trimws(reason)
-  if (!nzchar(reason)) "The reader gave no reason." else reason
+  if (!nzchar(reason)) "The reader gave no reason." else .tdc_escape_md_text(reason)
 }
 
 # The data files data_check could not open: `unreadable` holds data_check's
@@ -485,7 +647,7 @@
 # whoever reuses the data (damaged, empty, password-protected, or text with a
 # spreadsheet's extension), so a person must look: manual.
 .tdc_check_data_readable <- function(unreadable, dc_error, rules, files = NULL, columns = NULL,
-                                     dc_findings = NULL) {
+                                     dc_findings = NULL, acq = NULL) {
   title <- "Data files can be opened"
   if (!is.null(dc_error)) {
     return(list(item = .tdc_check_failed("data_readable", "2", title, dc_error,
@@ -493,10 +655,20 @@
                 table = NULL, findings = NULL))
   }
   # data_check names a file by its name only (its path where several files
-  # share a name); its path in the package and its location come from the
-  # file table
+  # share a name); prefer exact path match, else unique basename match
+  idx_of <- function(file) {
+    if (is.null(files) || !nrow(files)) return(rep(NA_integer_, length(file)))
+    vapply(file, function(f) {
+      hp <- which(files$path == f)
+      if (length(hp) == 1L) return(hp[[1]])
+      hn <- which(files$name == f)
+      if (length(hn) == 1L) return(hn[[1]])
+      if (length(hp)) return(hp[[1]])
+      NA_integer_
+    }, integer(1), USE.NAMES = FALSE)
+  }
   path_of <- function(file) {
-    at <- if (!is.null(files)) match(file, files$name) else rep(NA_integer_, length(file))
+    at <- idx_of(file)
     ifelse(is.na(at), file, files$path[at])
   }
   # columns metacheck could read only as their plain stored numbers, because
@@ -508,7 +680,15 @@
   ws_rds <- if (!is.null(dc_findings) && all(c("check", "source_file") %in% names(dc_findings))) {
     unique(dc_findings$source_file[dc_findings$check %in% "R workspace named .rds"])
   }
-  if (!length(unreadable) && !NROW(needs) && !length(ws_rds)) {
+  n_not_acq <- if (!is.null(acq)) acq$n_data_not_acquired %||% acq$n_data_missing %||% 0L else 0L
+  n_list <- if (!is.null(acq)) acq$n_data_listed %||% 0L else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
+  unr_names <- sub(":.*$", "", unreadable)
+  already_reported <- unique(c(unr_names, path_of(unr_names), ws_rds, path_of(ws_rds)))
+  silent_unread <- if (!is.null(acq)) setdiff(acq$silent_unread_files %||% character(0), already_reported) else character(0)
+  if (!length(unreadable) && !NROW(needs) && !length(ws_rds) && !length(silent_unread) &&
+      n_not_acq == 0L && !incomplete_list && !length(opaque_arch)) {
     return(list(item = .tdc_item("data_readable", "2", title, "pass",
                                  "Every data file the check reads (tables, spreadsheets, statistics files) could be opened."),
                 table = NULL, findings = NULL))
@@ -519,15 +699,15 @@
   if (length(unreadable)) {
     file <- sub(":.*$", "", unreadable)
     why <- trimws(sub("^[^:]*:", "", unreadable))
-    at <- if (!is.null(files)) match(file, files$name) else rep(NA_integer_, length(file))
+    at <- idx_of(file)
     location <- if (!is.null(files)) files$location[at] else rep(NA_character_, length(file))
     why <- vapply(seq_along(file), function(i) .tdc_unreadable_reason(file[[i]], location[[i]], why[[i]]), character(1))
     file <- path_of(file)
     text_file <- grepl("^It is a text file", why)
     needs_pkg <- grepl("^It needs the R package", why)
-    tbl <- data.frame(File = paste0("`", file, "`"), `Why it could not be opened` = why, check.names = FALSE)
+    tbl <- data.frame(File = .tdc_inline_code(file), `Why it could not be opened` = why, check.names = FALSE)
     found <- sprintf("%d data file%s could not be opened: %s (see the table). %s not checked for personal data, missing values or the codebook.",
-                     length(file), if (length(file) == 1) "" else "s", .tdc_list(paste0("`", file, "`"), 5),
+                     length(file), if (length(file) == 1) "" else "s", .tdc_list(.tdc_inline_code(file), 5),
                      if (length(file) == 1) "It was" else "They were")
     todo <- c(if (any(text_file)) "Give text files the extension of what they hold (.tsv, .csv or .txt).",
               if (any(needs_pkg)) "Share files that need an R package to be opened in an open format such as CSV.",
@@ -541,7 +721,8 @@
     by_file <- split(needs, factor(needs$path, levels = unique(needs$path)))
     desc <- vapply(names(by_file), function(p) {
       g <- by_file[[p]]
-      sprintf("`%s` (%s)", p, paste(sprintf("column `%s`: %s", g$column_name, g$needs_package), collapse = "; "))
+      sprintf("%s (%s)", .tdc_inline_code(p),
+              paste(sprintf("column %s: %s", .tdc_inline_code(g$column_name), g$needs_package), collapse = "; "))
     }, character(1))
     found <- c(found, sprintf("%d data file%s could be read only by using the plain stored numbers of columns whose values need an R package: %s. Without that package, %s cannot be opened.",
                               length(by_file), if (length(by_file) == 1) "" else "s", paste(desc, collapse = ", "),
@@ -555,10 +736,37 @@
     found <- c(found, sprintf("%d .rds file%s %s saved with save() instead of saveRDS(), so readRDS() cannot open %s: %s.",
                               length(ws_path), if (length(ws_path) == 1) "" else "s",
                               if (length(ws_path) == 1) "was" else "were", if (length(ws_path) == 1) "it" else "them",
-                              .tdc_list(paste0("`", ws_path, "`"), 5)))
+                              .tdc_list(.tdc_inline_code(ws_path), 5)))
     todo <- c(todo, "Rename .rds files made with save() to .RData, or save them with saveRDS(); better still, share the data in an open format such as CSV.")
     status <- c(status, .tdc_sev(rules, "data-rds-workspace"))
     fnd <- rbind(fnd, data.frame(path = ws_path, problem = "an R workspace (made with save()) with the extension .rds"))
+  }
+  if (length(silent_unread)) {
+    found <- c(found, sprintf("%d data file%s yielded no readable table: %s. %s not checked for personal data, missing values or the codebook.",
+                              length(silent_unread), if (length(silent_unread) == 1L) "" else "s",
+                              .tdc_list(.tdc_inline_code(silent_unread), 5),
+                              if (length(silent_unread) == 1L) "It was" else "They were"))
+    todo <- c(todo, "Open these data files locally to verify they are valid, non-empty tables.")
+    status <- c(status, "manual")
+    fnd <- rbind(fnd, data.frame(path = silent_unread, problem = "no readable table was extracted"))
+  }
+  if (n_not_acq > 0L) {
+    found <- c(found, sprintf("%d of %d data file%s could not be downloaded or read (exceeded limits, Git LFS pointer, or unavailable), so %s could not be opened here.",
+                              n_not_acq, n_list, if (n_list == 1) "" else "s", if (n_not_acq == 1) "it" else "they"))
+    todo <- c(todo, "Download the remaining data files and check locally that they open cleanly.")
+    status <- c(status, "manual")
+  }
+  if (incomplete_list) {
+    found <- c(found, "The repository listing is incomplete, so other data files may exist that were not checked.")
+    todo <- c(todo, "Check the full repository locally to verify all data files open cleanly.")
+    status <- c(status, "manual")
+  }
+  if (length(opaque_arch)) {
+    found <- c(found, sprintf("Contents of %d archive%s could not be listed completely (%s), so any data files inside could not be checked.",
+                              length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                              .tdc_list(.tdc_inline_code(opaque_arch), 3)))
+    todo <- c(todo, "Unpack these archives and check locally that any data files inside open cleanly.")
+    status <- c(status, "manual")
   }
   if (length(todo) > 1) todo <- paste0("- ", todo)
   list(item = .tdc_item("data_readable", "2", title, .tdc_worst(status), found, todo),
@@ -570,31 +778,89 @@
 # codebook_check's matching: every column of a table that no codebook or
 # README variable list describes is a warn; without any codebook, not
 # applicable (the components table says whether there is one).
-.tdc_check_codebook_columns <- function(cb, rules) {
+.tdc_check_codebook_columns <- function(cb, rules, acq = NULL) {
   title <- "Columns are described in the codebook"
+  dc_failed <- isTRUE(!is.null(acq) && isTRUE(acq$dc_failed))
+  n_miss <- if (!is.null(acq)) acq$n_data_missing %||% 0L else 0L
+  n_list <- if (!is.null(acq)) acq$n_data_listed %||% 0L else 0L
+  n_cb_miss <- if (!is.null(acq)) acq$n_codebook_missing %||% 0L else 0L
+  n_rd_miss <- if (!is.null(acq)) acq$n_readme_missing %||% 0L else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
   n_vars <- cb$summary_table$codebook_var_n %||% 0
   tbl_cb <- cb$table
   if (is.null(cb) || !sum(n_vars, na.rm = TRUE) || is.null(tbl_cb) || !nrow(tbl_cb)) {
+    if (dc_failed) {
+      return(list(item = .tdc_item("codebook_columns", "2", title, "manual",
+                                   "metacheck's data_check could not complete, so columns could not be compared with the codebook.",
+                                   "Check the data files and codebook locally."),
+                  table = NULL, findings = NULL))
+    }
+    if (n_cb_miss > 0L || n_rd_miss > 0L) {
+      parts <- c(
+        if (n_cb_miss > 0L) sprintf("%d codebook file%s", n_cb_miss, if (n_cb_miss == 1L) "" else "s"),
+        if (n_rd_miss > 0L) sprintf("%d README file%s (which may contain a variable list)", n_rd_miss, if (n_rd_miss == 1L) "" else "s")
+      )
+      return(list(item = .tdc_item("codebook_columns", "2", title, "manual",
+                                   sprintf("%s could not be downloaded or read, so columns could not be compared with the codebook.",
+                                           paste(parts, collapse = " and ")),
+                                   "Download the codebook, README and data files and check them locally."),
+                  table = NULL, findings = NULL))
+    }
+    if (n_miss > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      msg <- if (n_miss > 0L) {
+        sprintf("%d of %d data file%s could not be downloaded or read, so columns could not be compared with the codebook.",
+                n_miss, n_list, if (n_list == 1) "" else "s")
+      } else if (length(opaque_arch) > 0L) {
+        sprintf("Contents of %d archive%s could not be listed completely (%s), so it is unclear whether a codebook and all data files were checked.",
+                length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s", .tdc_list(.tdc_inline_code(opaque_arch), 3))
+      } else {
+        "The repository listing is incomplete, so it is unclear whether a codebook and all data files were checked."
+      }
+      return(list(item = .tdc_item("codebook_columns", "2", title, "manual", msg,
+                                   "Download the package and check its columns against the codebook locally."),
+                  table = NULL, findings = NULL))
+    }
     return(list(item = .tdc_item("codebook_columns", "2", title, "na",
                                  "No codebook or variable list was found to compare the columns with (see \"Data dictionary or codebook\" in the components table)."),
                 table = NULL, findings = NULL))
   }
   undescribed <- tbl_cb[!tbl_cb$label_status %in% c("labelled", "conflicted"), , drop = FALSE]
   if (!nrow(undescribed)) {
+    if (dc_failed || n_miss > 0L || n_cb_miss > 0L || n_rd_miss > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      return(list(item = .tdc_item("codebook_columns", "2", title, "manual",
+                                   sprintf("All %d columns read are described in %s, but not all package files could be listed, downloaded or read.",
+                                           nrow(tbl_cb),
+                                           .tdc_list(.tdc_inline_code(unique(stats::na.omit(tbl_cb$label_source))), 3)),
+                                   "Check the remaining data files against the codebook locally."),
+                  table = NULL, findings = undescribed))
+    }
     return(list(item = .tdc_item("codebook_columns", "2", title, "pass",
                                  sprintf("All %d columns are described in %s.", nrow(tbl_cb),
-                                         .tdc_list(paste0("`", unique(stats::na.omit(tbl_cb$label_source)), "`"), 3))),
+                                         .tdc_list(.tdc_inline_code(unique(stats::na.omit(tbl_cb$label_source))), 3))),
                 table = NULL, findings = undescribed))
   }
   by_file <- split(undescribed$column_name, factor(undescribed$source_file, unique(undescribed$source_file)))
-  tbl <- data.frame(File = paste0("`", names(by_file), "`"),
-                    `Columns not described` = vapply(by_file, function(x) .tdc_list(paste0("`", x, "`"), 12), character(1)),
+  tbl <- data.frame(File = .tdc_inline_code(names(by_file)),
+                    `Columns not described` = vapply(by_file, function(x) .tdc_list(.tdc_inline_code(x), 12), character(1)),
                     check.names = FALSE)
   rownames(tbl) <- NULL
-  list(item = .tdc_item("codebook_columns", "2", title, .tdc_sev(rules, "codebook-columns-undocumented"),
-                        sprintf("%d of the %d columns are not described in the codebook or the README's variable list (see the table).",
-                                nrow(undescribed), nrow(tbl_cb)),
-                        "Describe these columns in the codebook or the README."),
+  docs_uncertain <- n_cb_miss > 0L || n_rd_miss > 0L || incomplete_list || length(opaque_arch) > 0L
+  note <- c(
+    if (n_miss > 0L) sprintf("%d of %d data file%s could not be downloaded or read and %s not compared with the codebook.",
+                             n_miss, n_list, if (n_list == 1) "" else "s", if (n_miss == 1) "was" else "were"),
+    if (docs_uncertain) "Some documentation files (codebook, README, or unlisted/archived files) could not be read, so these columns may be described elsewhere."
+  )
+  status <- if (docs_uncertain) "manual" else .tdc_sev(rules, "codebook-columns-undocumented")
+  todo <- if (docs_uncertain) {
+    "Check the unread codebook, README or archived documentation locally; if these columns are not described there, add them."
+  } else {
+    "Describe these columns in the codebook or the README."
+  }
+  list(item = .tdc_item("codebook_columns", "2", title, status,
+                        sprintf("%d of the %d columns are not described in the codebook or the README's variable list%s (see the table).",
+                                nrow(undescribed), nrow(tbl_cb), if (docs_uncertain) " read here" else ""),
+                        todo, note = if (length(note)) note else NULL),
        table = tbl, findings = undescribed[, c("source_file", "column_name")])
 }
 
@@ -627,7 +893,7 @@
 # A table as text, every cell as written: CSV and TSV read again from the
 # file (data_check's tables turn "NA" and empty cells into the same missing
 # value), other tables from data_check's copy.
-.tdc_raw_table <- function(file_row, preview) {
+.tdc_raw_table <- function(file_row, preview, max_rows = 100000L) {
   loc <- file_row$location
   if (!is.na(loc) && file.exists(loc) && file_row$ext %in% c("csv", "tsv")) {
     sep <- if (file_row$ext == "tsv") "\t" else ","
@@ -636,9 +902,12 @@
         lengths(regmatches(first, gregexpr(",", first)))) sep <- ";"
     raw <- tryCatch(utils::read.table(loc, sep = sep, header = TRUE, colClasses = "character",
                                       na.strings = character(0), quote = "\"", comment.char = "",
-                                      check.names = FALSE, nrows = 1e5, fill = TRUE, encoding = "UTF-8"),
+                                      check.names = FALSE, nrows = as.integer(max_rows) + 1L,
+                                      fill = TRUE, encoding = "UTF-8"),
                     error = function(e) NULL)
     if (!is.null(raw)) {
+      truncated <- nrow(raw) > as.integer(max_rows)
+      if (truncated) raw <- raw[seq_len(as.integer(max_rows)), , drop = FALSE]
       # a file in the older Windows encoding (as Excel often saves CSV) is
       # not valid UTF-8, which text functions such as trimws() refuse;
       # read as Latin-1 instead, as .tdc_read_text() does
@@ -649,6 +918,7 @@
       }
       raw[] <- lapply(raw, to_utf8)
       names(raw) <- to_utf8(names(raw))
+      if (truncated) attr(raw, "truncated") <- TRUE
       return(raw)
     }
   }
@@ -664,19 +934,47 @@
 # only, the numeric columns whose unit is not recognised from the column name
 # (data_check's unit, or a unit at the end of the name such as "_cm"), the
 # codebook or the README's variable list.
-.tdc_check_missing_units <- function(dc, files, doc_text, rules) {
+.tdc_check_missing_units <- function(dc, files, doc_text, rules, acq = NULL) {
   title <- "One notation for missing values per table"
-  previews <- dc$previews %||% list()
+  dc_failed <- isTRUE(!is.null(acq) && isTRUE(acq$dc_failed))
+  n_miss <- if (!is.null(acq)) acq$n_data_missing %||% 0L else 0L
+  n_list <- if (!is.null(acq)) acq$n_data_listed %||% 0L else 0L
+  partial_prev <- if (!is.null(acq)) length(acq$previews_partial %||% character(0)) else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
+  previews <- dc[["previews"]] %||% list()
+  dc_struct <- if (is.list(dc) && is.data.frame(dc[["structure"]])) dc[["structure"]] else NULL
   data_files <- files[files$data_type %in% "data", , drop = FALSE]
+  resolve_raw_row <- function(file) {
+    base_key <- sub(" \\[[^\\]]+\\]$", "", file)
+    if (!is.null(dc_struct) && nrow(dc_struct) && "source_file" %in% names(dc_struct)) {
+      hit <- which(as.character(dc_struct$source_file) %in% c(file, base_key))
+      if (length(hit) == 1L) {
+        loc <- if ("file_location" %in% names(dc_struct)) as.character(dc_struct$file_location[[hit]]) else NA_character_
+        fn <- if ("file_name" %in% names(dc_struct)) as.character(dc_struct$file_name[[hit]]) else base_key
+        if (.tdc_has_local(loc)) return(data.frame(location = loc, ext = tolower(tools::file_ext(fn))))
+        m <- .tdc_match_file_rows(dc_struct[hit, , drop = FALSE], data_files)
+        if (!is.na(m[[1]])) return(data_files[m[[1]], , drop = FALSE])
+        return(data.frame(location = NA_character_, ext = ""))
+      }
+    }
+    fp <- which(data_files$path == base_key)
+    if (length(fp) == 1L) return(data_files[fp[[1]], , drop = FALSE])
+    fn <- which(data_files$name == base_key)
+    if (length(fn) == 1L) return(data_files[fn[[1]], , drop = FALSE])
+    data.frame(location = NA_character_, ext = "")
+  }
   rows <- list()
+  truncated_files <- character(0)
   for (file in names(previews)) {
-    fr <- data_files[data_files$name == file | data_files$path == file, , drop = FALSE]
-    tbl <- .tdc_raw_table(if (nrow(fr)) fr[1, ] else data.frame(location = NA, ext = ""), previews[[file]])
+    fr <- resolve_raw_row(file)
+    tbl <- .tdc_raw_table(fr, previews[[file]])
+    if (isTRUE(attr(tbl, "truncated"))) truncated_files <- c(truncated_files, file)
     if (!is.data.frame(tbl) || !ncol(tbl)) next
     per_col <- lapply(tbl, .tdc_missing_notations)
     used <- unique(unlist(per_col))
     if (length(used) >= 2) {
-      cols <- vapply(used, function(u) .tdc_list(paste0("`", names(per_col)[vapply(per_col, function(p) u %in% p, logical(1))], "`"), 4), character(1))
+      cols <- vapply(used, function(u) .tdc_list(.tdc_inline_code(names(per_col)[vapply(per_col, function(p) u %in% p, logical(1))]), 4), character(1))
       rows[[length(rows) + 1]] <- data.frame(path = file, notations = paste(sprintf("%s (%s)", used, cols), collapse = "; "))
     }
   }
@@ -695,7 +993,7 @@
       length(l) > 0 && any(grepl(unit_re, l, perl = TRUE))
     }, logical(1))
     left <- num[!by_name & !in_docs, , drop = FALSE]
-    no_unit <- sprintf("`%s` (`%s`)", left$column_name, left$source_file)
+    no_unit <- sprintf("%s (%s)", .tdc_inline_code(left$column_name), .tdc_inline_code(left$source_file))
   }
   units <- if (length(no_unit)) {
     list(found = sprintf("%d numeric column%s %s no recognisable unit in the column name, the codebook or the README: %s.",
@@ -704,21 +1002,57 @@
   }
   units_note <- if (!is.null(units)) paste("For information:", units$found, units$todo)
   if (!length(previews)) {
+    if (dc_failed || n_miss > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      msg <- if (dc_failed) {
+        "metacheck's data_check could not complete, so missing-value notations could not be checked."
+      } else if (n_miss > 0L) {
+        sprintf("%d of %d data file%s could not be downloaded or read, so missing-value notations could not be checked.",
+                n_miss, n_list, if (n_list == 1) "" else "s")
+      } else if (length(opaque_arch) > 0L) {
+        sprintf("Contents of %d archive%s could not be listed completely (%s), so missing-value notations could not be verified across the full package.",
+                length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s", .tdc_list(.tdc_inline_code(opaque_arch), 3))
+      } else {
+        "The repository listing is incomplete, so missing-value notations could not be verified across the full package."
+      }
+      return(list(item = .tdc_item("missing_values", "2", title, "manual", msg,
+                                   "Download the data files and check missing-value notations locally."),
+                  table = NULL, findings = NULL, note = units_note, units = units))
+    }
     return(list(item = .tdc_item("missing_values", "2", title, "na", "No tables were read."),
                 table = NULL, findings = NULL, note = units_note, units = units))
   }
   if (is.null(mixed)) {
+    if (dc_failed || n_miss > 0L || partial_prev > 0L || length(truncated_files) > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      trunc_txt <- if (length(truncated_files)) {
+        sprintf(" (%d large CSV/TSV file%s checked only for the first 100,000 rows: %s)",
+                length(truncated_files), if (length(truncated_files) == 1L) "" else "s",
+                .tdc_list(.tdc_inline_code(truncated_files), 3))
+      } else ""
+      return(list(item = .tdc_item("missing_values", "2", title, "manual",
+                                   sprintf("Each of the %d table%s read uses at most one notation for missing values, but not all data files could be read in full%s.",
+                                           length(previews), if (length(previews) == 1) "" else "s", trunc_txt),
+                                   "Check the remaining data files for mixed missing-value notations locally."),
+                  table = NULL, findings = NULL, note = units_note, units = units))
+    }
     return(list(item = .tdc_item("missing_values", "2", title, "pass",
                                  sprintf("Each of the %d table%s read uses at most one notation for missing values.",
                                          length(previews), if (length(previews) == 1) "" else "s")),
                 table = NULL, findings = NULL, note = units_note, units = units))
   }
-  tbl <- data.frame(File = paste0("`", mixed$path, "`"), `Notations for missing values (columns)` = mixed$notations,
+  tbl <- data.frame(File = .tdc_inline_code(mixed$path), `Notations for missing values (columns)` = mixed$notations,
                     check.names = FALSE)
+  miss_note <- c(
+    if (n_miss > 0L) sprintf("%d of %d data file%s could not be downloaded or read and %s not checked.",
+                             n_miss, n_list, if (n_list == 1) "" else "s", if (n_miss == 1) "was" else "were"),
+    if (length(opaque_arch) > 0L) sprintf("Contents of %d archive%s could not be listed completely (%s).",
+                                          length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                                          .tdc_list(.tdc_inline_code(opaque_arch), 3))
+  )
   list(item = .tdc_item("missing_values", "2", title, .tdc_sev(rules, "missing-codes-mixed"),
                         sprintf("%d table%s use%s more than one notation for missing values (for example empty cells and -999).",
                                 nrow(mixed), if (nrow(mixed) == 1) "" else "s", if (nrow(mixed) == 1) "s" else ""),
-                        "Use one notation per table, and say which in the codebook or the README."),
+                        "Use one notation per table, and say which in the codebook or the README.",
+                        note = if (length(miss_note)) miss_note else NULL),
        table = tbl, findings = mixed, note = units_note, units = units)
 }
 
@@ -726,18 +1060,56 @@
 
 # metacheck's code_check as it is: anything it flags is a warn, never a fail
 # (TU/e only wants to experiment with it); its report is shown under the line.
-.tdc_check_code <- function(cc, rules) {
+.tdc_check_code <- function(cc, rules, acq = NULL) {
   title <- "Code check (metacheck's code_check)"
+  n_code_miss <- if (!is.null(acq)) acq$n_code_missing %||% 0L else 0L
+  n_code_list <- if (!is.null(acq)) acq$n_code_listed %||% 0L else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
   if (is.null(cc) || identical(cc$traffic_light, "na")) {
+    if (n_code_miss > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      msg <- if (n_code_miss > 0L) {
+        sprintf("%d of %d code file%s could not be downloaded, so code_check could not inspect %s.",
+                n_code_miss, n_code_list, if (n_code_list == 1) "" else "s",
+                if (n_code_miss == 1) "it" else "them")
+      } else if (length(opaque_arch) > 0L) {
+        sprintf("No code files were checked outside uninspected archives, and contents of %d archive%s could not be listed completely (%s).",
+                length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s", .tdc_list(.tdc_inline_code(opaque_arch), 3))
+      } else {
+        "No code files were checked in the listed files, but the repository listing is incomplete."
+      }
+      return(list(item = .tdc_item("code_check", "2", title, "manual", msg,
+                                   "Download the code files and check them locally."),
+                  table = NULL, note = NULL))
+    }
     return(list(item = .tdc_item("code_check", "2", title, "na", "The package has no code files."),
                 table = NULL, note = NULL))
   }
   status <- if (cc$traffic_light %in% c("red", "yellow")) .tdc_sev(rules, "code-check-flagged") else "pass"
   fc <- .tdc_code_findings(cc)
+  found <- c(fc$files, if (length(fc$found)) paste0("- ", fc$found) else "No problems were found.")
+  todo <- if (length(fc$todo) > 1) paste0("- ", fc$todo) else fc$todo
+  if (n_code_miss > 0L) {
+    if (status == "pass") status <- "manual"
+    found <- c(found, sprintf("%d of %d code file%s could not be downloaded and %s not checked.",
+                              n_code_miss, n_code_list, if (n_code_list == 1) "" else "s",
+                              if (n_code_miss == 1) "was" else "were"))
+    if (!length(todo)) todo <- "Download the remaining code files and check them locally."
+  }
+  if (length(opaque_arch) > 0L) {
+    if (status == "pass") status <- "manual"
+    found <- c(found, sprintf("Contents of %d archive%s could not be listed completely (%s), so other code files may exist.",
+                              length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                              .tdc_list(.tdc_inline_code(opaque_arch), 3)))
+    if (!length(todo)) todo <- "Unpack these archives and check any code files locally."
+  }
+  if (incomplete_list) {
+    if (status == "pass") status <- "manual"
+    found <- c(found, "The repository listing is incomplete, so other code files may exist that were not checked.")
+    if (!length(todo)) todo <- "Check the full repository locally."
+  }
   report <- gsub("^(#+) ", "\\1## ", unlist(strsplit(paste(cc$report %||% character(0), collapse = "\n"), "\n")))
-  list(item = .tdc_item("code_check", "2", title, status,
-                        c(fc$files, if (length(fc$found)) paste0("- ", fc$found) else "No problems were found."),
-                        if (length(fc$todo) > 1) paste0("- ", fc$todo) else fc$todo),
+  list(item = .tdc_item("code_check", "2", title, status, found, todo),
        table = NULL,
        note = c("::: {.callout-note collapse=\"true\" title=\"code_check's report\"}", report, ":::"))
 }
@@ -749,7 +1121,7 @@
   if (!is.data.frame(tbl)) tbl <- data.frame(file_name = character(0))
   col <- function(x) if (x %in% names(tbl)) tbl[[x]] else rep(NA, nrow(tbl))
   shown <- if ("file_path" %in% names(tbl)) ifelse(is.na(tbl$file_path), tbl$file_name, tbl$file_path) else tbl$file_name
-  shown <- paste0("`", shown, "`")
+  shown <- .tdc_inline_code(shown)
   n <- function(k, one, more) sprintf("%d %s", k, if (k == 1) one else more)
   langs <- table(factor(col("language")))
   files <- if (nrow(tbl)) {
@@ -766,7 +1138,7 @@
   if (length(abs)) {
     paths <- vapply(abs, function(i) {
       p <- trimws(strsplit(col("absolute_paths")[[i]] %||% "", ",", fixed = TRUE)[[1]])
-      sprintf("%s in %s", .tdc_list(paste0("`", p[nzchar(p)], "`"), 2), shown[[i]])
+      sprintf("%s in %s", .tdc_list(.tdc_inline_code(p[nzchar(p)]), 2), shown[[i]])
     }, character(1))
     add(sprintf("%s absolute paths, which only exist on the author's computer: %s.",
                 n(length(abs), "file has", "files have"), paste(paths, collapse = "; ")),
@@ -775,7 +1147,7 @@
   miss <- which(col("loaded_files_missing") > 0)
   if (length(miss)) {
     add(sprintf("%s files that are not in the package: %s.", n(length(miss), "file loads", "files load"),
-                paste(sprintf("%s (in %s)", col("loaded_files_missing_names")[miss], shown[miss]), collapse = "; ")),
+                paste(sprintf("%s (in %s)", .tdc_escape_md_text(col("loaded_files_missing_names")[miss]), shown[miss]), collapse = "; ")),
         "Add the missing files, or correct their names in the code.")
   }
   setwd <- which(col("code_setwd") > 0)
@@ -827,7 +1199,7 @@
 # error, or NULL when the code was not run): every script that errored, timed
 # out or could not be run is a warn, as for the code check; its report is
 # shown under the line.
-.tdc_check_code_runs <- function(rp, run_code, rules) {
+.tdc_check_code_runs <- function(rp, run_code, rules, acq = NULL) {
   title <- "The code runs (metacheck's reproducibility_check)"
   none <- function(status, found, todo = NULL) {
     list(item = .tdc_item("code_runs", "2", title, status, found, todo), table = NULL, note = NULL)
@@ -835,15 +1207,31 @@
   if (!isTRUE(run_code)) return(none("na", "The code was not run (ask for it with `run_code = TRUE`)."))
   if (inherits(rp, "error") || identical(rp$traffic_light, "fail")) {
     why <- if (inherits(rp, "error")) conditionMessage(rp) else paste(rp$report %||% "", collapse = " ")
+    why <- .tdc_short_quote(why, 300)
     return(none(.tdc_sev(rules, "code-run-unclear"), sprintf("The code could not be run: %s", why),
                 "Check by hand whether the code runs."))
   }
   rr <- rp$run_results
+  n_code_miss <- if (!is.null(acq)) acq$n_code_missing %||% 0L else 0L
+  incomplete_list <- isTRUE(!is.null(acq) && isTRUE(acq$listing_incomplete))
+  opaque_arch <- if (!is.null(acq)) acq$opaque_archives %||% character(0) else character(0)
   if (is.null(rp) || !is.data.frame(rr) || !nrow(rr) || !"outcome" %in% names(rr)) {
+    if (n_code_miss > 0L || incomplete_list || length(opaque_arch) > 0L) {
+      msg <- if (n_code_miss > 0L) {
+        sprintf("%d code file%s could not be downloaded, so the code could not be run.",
+                n_code_miss, if (n_code_miss == 1L) "" else "s")
+      } else if (length(opaque_arch) > 0L) {
+        sprintf("Contents of %d archive%s could not be listed completely (%s), so it is unclear whether runnable code exists.",
+                length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s", .tdc_list(.tdc_inline_code(opaque_arch), 3))
+      } else {
+        "The repository listing is incomplete, so it is unclear whether runnable code exists."
+      }
+      return(none("manual", msg, "Download the package and run the code locally."))
+    }
     return(none("na", "The package has no R or Python code that could be run."))
   }
-  oc <- rr$outcome
-  names_of <- function(o) .tdc_list(paste0("`", rr$file_name[oc %in% o], "`"), 5)
+  oc <- as.character(rr$outcome)
+  names_of <- function(o) .tdc_list(.tdc_inline_code(rr$file_name[oc %in% o]), 5)
   n <- function(o) sum(oc %in% o)
   first_line <- function(x) {
     x <- trimws(strsplit(x %||% "", "\n", fixed = TRUE)[[1]])
@@ -852,14 +1240,26 @@
   }
   errors <- vapply(which(oc == "errored"), function(i) {
     e <- if ("error" %in% names(rr)) first_line(rr$error[[i]]) else ""
-    sprintf("- `%s`%s", rr$file_name[[i]], if (nzchar(e)) sprintf(": \"%s\"", e) else "")
+    sprintf("- %s%s", .tdc_inline_code(rr$file_name[[i]]), if (nzchar(e)) sprintf(": \"%s\"", e) else "")
   }, character(1))
+  problem_oc <- c("errored", "timed_out", "skipped_missing_inputs", "not_parsed",
+                  "dependency_unavailable", "skipped_time_limit")
+  non_script_oc <- c("run_by_import", "run_by_source", "defines_functions", "not_analysis", "empty")
+  inconclusive_oc <- c("not_downloaded", "docker_failed", "needs_internet", "needs_a_person",
+                       "download_too_large", "out_of_memory", "not_read")
+  unknown_oc <- setdiff(unique(oc), c("ran_ok", problem_oc, non_script_oc, inconclusive_oc))
+  manual_oc <- c(inconclusive_oc, unknown_oc)
   ran <- n(c("ran_ok", "errored", "timed_out"))
-  # files other files import or source are not scripts of their own
-  own <- length(oc) - n(c("run_by_import", "run_by_source"))
-  found <- c(sprintf("%d of %d script%s %s run: %d without an error, %d with an error, %d still running at the time limit.",
-                     ran, own, if (own == 1) "" else "s", if (ran == 1) "was" else "were",
-                     n("ran_ok"), n("errored"), n("timed_out")),
+  # files other files import/source or non-analysis helpers are not standalone scripts
+  own <- length(oc) - n(non_script_oc)
+  summary_line <- if (own == 0L) {
+    "No standalone analysis scripts were run (all listed files are helper/imported modules, non-analysis files, or empty)."
+  } else {
+    sprintf("%d of %d script%s %s run: %d without an error, %d with an error, %d still running at the time limit.",
+            ran, own, if (own == 1) "" else "s", if (ran == 1) "was" else "were",
+            n("ran_ok"), n("errored"), n("timed_out"))
+  }
+  found <- c(summary_line,
              if (n("skipped_missing_inputs")) sprintf("Not run, because files they read are not in the package: %s.", names_of("skipped_missing_inputs")),
              if (n("dependency_unavailable")) sprintf("Not run, because a package they need could not be installed: %s.", names_of("dependency_unavailable")),
              if (n("not_parsed")) sprintf("Not run, because the code could not be read: %s.", names_of("not_parsed")),
@@ -867,6 +1267,15 @@
              # metacheck's limit for all scripts together (#4, item 6)
              if (n("skipped_time_limit")) sprintf("Not run, because the time for all scripts together had run out: %s.",
                                                   names_of("skipped_time_limit")),
+             if (n(manual_oc)) sprintf("Could not be tried here (not downloaded, sandbox/network/memory limit, or interactive): %s.",
+                                       names_of(manual_oc)),
+             if (n_code_miss > 0L) sprintf("%d additional code file%s could not be downloaded and %s not run.",
+                                           n_code_miss, if (n_code_miss == 1L) "" else "s",
+                                           if (n_code_miss == 1L) "was" else "were"),
+             if (incomplete_list) "The repository listing is incomplete, so other scripts may exist.",
+             if (length(opaque_arch) > 0L) sprintf("Contents of %d archive%s could not be listed completely (%s), so other scripts may exist.",
+                                                   length(opaque_arch), if (length(opaque_arch) == 1L) "" else "s",
+                                                   .tdc_list(.tdc_inline_code(opaque_arch), 3)),
              if (n(c("run_by_import", "run_by_source"))) sprintf("Not run on their own, because other files import or source them: %s.",
                                                                 names_of(c("run_by_import", "run_by_source"))),
              if (length(errors)) "The scripts with an error, and the last line of their error:",
@@ -875,11 +1284,15 @@
             if (n("skipped_missing_inputs")) "Add the files the scripts read, or say in the README where they can be found.",
             if (n("dependency_unavailable")) "List the packages the code needs, with their versions.",
             if (n("not_parsed")) "Correct the code so it can be read.",
-            if (n(c("timed_out", "skipped_time_limit"))) "Say in the README how long the scripts take to run.")
+            if (n(c("timed_out", "skipped_time_limit"))) "Say in the README how long the scripts take to run.",
+            if (n(manual_oc) || n_code_miss > 0L || incomplete_list || length(opaque_arch) > 0L) "Download the package and check locally whether the remaining scripts run.")
   if (length(todo) > 1) todo <- paste0("- ", todo)
-  status <- if (n(c("errored", "timed_out", "skipped_missing_inputs", "not_parsed", "dependency_unavailable",
-                    "skipped_time_limit"))) {
+  status <- if (n(problem_oc)) {
     .tdc_sev(rules, "code-run-problem")
+  } else if (n(manual_oc) || n_code_miss > 0L || incomplete_list || length(opaque_arch) > 0L || (own > 0L && ran == 0L)) {
+    "manual"
+  } else if (own == 0L || n("ran_ok") == 0L) {
+    "na"
   } else "pass"
   report <- gsub("^(#+) ", "\\1## ", unlist(strsplit(paste(rp$report %||% character(0), collapse = "\n"), "\n")))
   list(item = .tdc_item("code_runs", "2", title, status, found, todo,
@@ -891,17 +1304,42 @@
 # -- zipped packages ------------------------------------------------------------------
 
 # "Data packages should not be zipped before submission for RAPS": a package
-# handed in as a zip, and archives inside the package, fail.
-.tdc_check_zipped <- function(pkg, files, rules) {
+# handed in as a zip, and archives or compressed files inside the package
+# (including remote zip/tar containers peeked by repo_check), fail.
+.tdc_check_zipped <- function(pkg, files, rules, listing_incomplete = FALSE) {
   title <- "Not zipped"
-  archives <- files$path[files$ext %in% .tdc_archive_exts]
-  if (!isTRUE(pkg$zipped) && !length(archives)) {
+  local_arch <- files$path[files$ext %in% .tdc_archive_exts]
+  rem_tbl <- .tdc_remote_archive_table(files)
+  remote_arch <- rem_tbl$name
+  n_arch <- length(local_arch) + nrow(rem_tbl)
+  archives <- c(local_arch, remote_arch)
+  if (!isTRUE(pkg$zipped) && n_arch == 0L) {
+    if (isTRUE(listing_incomplete)) {
+      return(list(item = .tdc_item("zipped", "2", title, "manual",
+                                   "No archives were found in the listed files, but the repository listing is incomplete.",
+                                   "Check the full repository locally to verify it holds no archives."),
+                  table = NULL))
+    }
     return(list(item = .tdc_item("zipped", "2", title, "pass", "The package is not zipped and holds no archives."),
                 table = NULL))
   }
-  found <- c(if (isTRUE(pkg$zipped)) "The package was handed in as a zip.",
-             if (length(archives)) sprintf("The package holds %d archive%s: %s.", length(archives),
-                                           if (length(archives) == 1) "" else "s", .tdc_list(paste0("`", archives, "`"), 5)))
+  all_in_one <- isTRUE(pkg$remote) && nrow(rem_tbl) == 1L && !length(local_arch) &&
+    nrow(files) > 0L && "archive_url" %in% names(files) &&
+    all(!is.na(files$archive_url) & nzchar(files$archive_url))
+  is_single_compressed <- length(archives) > 0L &&
+    all(grepl("\\.(gz|bz2|xz)$", archives, ignore.case = TRUE) &
+          !grepl("\\.tar\\.(gz|bz2|xz)$", archives, ignore.case = TRUE))
+  kind_word <- if (is_single_compressed) "compressed file" else "archive"
+  one_fmt <- if (all_in_one) {
+    fmt <- rem_tbl$format[[1]]
+    if (!is.na(fmt) && nzchar(fmt) && fmt %in% c("zip", "tar", "tgz", "7z", "rar")) paste(fmt, "archive") else "archive"
+  } else "archive"
+  found <- c(
+    if (isTRUE(pkg$zipped)) "The package was handed in as a zip.",
+    if (all_in_one) sprintf("The repository holds the package as one %s: %s.", one_fmt, .tdc_inline_code(rem_tbl$name[[1]]))
+    else if (n_arch > 0L) sprintf("The package holds %d %s%s: %s.", n_arch, kind_word,
+                                  if (n_arch == 1L) "" else "s", .tdc_list(.tdc_inline_code(unique(archives)), 5))
+  )
   list(item = .tdc_item("zipped", "2", title, .tdc_sev(rules, "package-zipped"), found,
                         "Hand in the folder, with its files unpacked.",
                         "Data packages should not be zipped before submission for RAPS."), table = NULL)
@@ -912,7 +1350,7 @@
 # repo_check's junk files (useless_files), and junk beside a wrapper folder
 # (`outer_junk`, see .tdc_package()): "problem" kinds fail, version control
 # and editor settings warn.
-.tdc_check_junk <- function(useless, outer_junk, rules) {
+.tdc_check_junk <- function(useless, outer_junk, rules, listing_incomplete = FALSE) {
   title <- "No junk or temporary files"
   u <- if (!is.null(useless) && nrow(useless)) data.frame(path = useless$file_path, kind = useless$kind) else
     data.frame(path = character(0), kind = character(0))
@@ -920,6 +1358,12 @@
     u <- rbind(u, data.frame(path = outer_junk, kind = metacheck:::.useless_file_kind(sub("/$", "", outer_junk))))
   }
   if (!nrow(u)) {
+    if (isTRUE(listing_incomplete)) {
+      return(list(item = .tdc_item("junk", "2", title, "manual",
+                                   "No junk or temporary files were found in the listed files, but the repository listing is incomplete.",
+                                   "Check the full repository locally for junk or temporary files."),
+                  table = NULL, findings = u))
+    }
     return(list(item = .tdc_item("junk", "2", title, "pass", "The package has no junk or temporary files."),
                 table = NULL, findings = u))
   }
@@ -928,7 +1372,7 @@
   groups <- split(u, factor(u$kind, unique(u$kind)))
   tbl <- do.call(rbind, lapply(groups, function(g) {
     data.frame(Kind = g$kind[[1]],
-               Files = sprintf("%s: %s", format(nrow(g), big.mark = ","), .tdc_list(paste0("`", g$path, "`"), 3)),
+               Files = sprintf("%s: %s", format(nrow(g), big.mark = ","), .tdc_list(.tdc_inline_code(g$path), 3)),
                Result = .tdc_result_words[[g$status[[1]]]], status = g$status[[1]])
   }))
   tbl <- tbl[order(match(tbl$status, .tdc_status_levels)), , drop = FALSE]
