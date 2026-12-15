@@ -110,6 +110,97 @@ test_that(".tdc_check_ethics_docs", {
   expect_match(out$detail[out$item == "ethics"], "An approval is mentioned")
 })
 
+test_that("materials consent PDF (OSF sx86c pattern) is matched as manual, and Materials/approval or InformedChoice are not misclassified", {
+  f <- data.frame(
+    path = c("Materials/Qualtrics_Informationletter_Consentform_Baseline.pdf",
+             "Materials/approval_ratings.pdf",
+             "Materials/consent_logo.png",
+             "Materials/InformedChoice.pdf",
+             "admin/BlankConsentForm.pdf",
+             "admin/signed_consent.pdf",
+             "data/raw.csv"),
+    name = c("Qualtrics_Informationletter_Consentform_Baseline.pdf",
+             "approval_ratings.pdf",
+             "consent_logo.png",
+             "InformedChoice.pdf",
+             "BlankConsentForm.pdf",
+             "signed_consent.pdf",
+             "raw.csv"),
+    ext = c("pdf", "pdf", "png", "pdf", "pdf", "pdf", "csv"),
+    data_type = c("materials", "materials", "materials", "materials", "documentation", "documentation", "data"),
+    doc_role = rep(NA_character_, 7),
+    size = rep(100, 7),
+    location = rep(NA_character_, 7),
+    repo_url = rep(NA_character_, 7)
+  )
+  # Only the materials files (no signed_consent.pdf yet)
+  f_mat <- f[c(1, 2, 3, 4, 7), , drop = FALSE]
+  comp <- tdc$.tdc_check_components(f_mat, readme_sections = character(0), rules = rules)
+  expect_equal(comp$paths$consent, "Materials/Qualtrics_Informationletter_Consentform_Baseline.pdf")
+  expect_length(comp$paths$ethics, 0)  # Materials/approval_ratings.pdf must NOT match ethics
+  expect_false("Materials/consent_logo.png" %in% comp$paths$consent)
+  expect_false("Materials/InformedChoice.pdf" %in% comp$paths$consent)
+
+  # In section 1.3, a materials consent PDF is NEVER a false pass when answer != "no"
+  res_yes <- tdc$.tdc_check_ethics_docs("yes", comp$paths, f_mat, list(), rules)
+  expect_equal(res_yes$status[res_yes$item == "consent"], "manual")
+  expect_match(res_yes$found[res_yes$item == "consent"], "study materials")
+  expect_match(res_yes$todo[res_yes$item == "consent"], "recorded digitally")
+  res_unc <- tdc$.tdc_check_ethics_docs("unclear", comp$paths, f_mat, list(), rules)
+  expect_equal(res_unc$status[res_unc$item == "consent"], "manual")
+
+  # Materials consent + CamelCase BlankConsentForm.pdf must STILL be manual (not pass!)
+  f_blank <- f[c(1, 5, 7), , drop = FALSE]
+  comp_blank <- tdc$.tdc_check_components(f_blank, readme_sections = character(0), rules = rules)
+  res_blank <- tdc$.tdc_check_ethics_docs("yes", comp_blank$paths, f_blank, list(), rules)
+  expect_equal(res_blank$status[res_blank$item == "consent"], "manual")
+
+  # When a documentation signed consent form is ALSO present (without blank), consent passes
+  f_signed <- f[c(1, 6, 7), , drop = FALSE]
+  comp_both <- tdc$.tdc_check_components(f_signed, readme_sections = character(0), rules = rules)
+  res_both <- tdc$.tdc_check_ethics_docs("yes", comp_both$paths, f_signed, list(), rules)
+  expect_equal(res_both$status[res_both$item == "consent"], "pass")
+
+  # Weak, negated, withdrawal, informational, or unverified secondary docs must
+  # NEVER clear manual review alongside materials consent (for both yes & unclear)
+  for (weak_path in c("admin/UnsignedConsentForm.pdf",
+                      "admin/NotSignedConsentForm.pdf",
+                      "admin/ConsentWithdrawal.pdf",
+                      "admin/ConsentInformationSheet.pdf",
+                      "admin/NoConsent.pdf",
+                      "admin/ConsentForm.pdf",
+                      "admin/templates/ConsentForm.pdf",
+                      "admin/InformedChoice.pdf",
+                      "admin/InformationLetter_Consent.pdf")) {
+    f_weak <- rbind(
+      f[c(1, 7), , drop = FALSE],
+      data.frame(path = weak_path, name = basename(weak_path), ext = "pdf",
+                 data_type = "documentation", doc_role = NA_character_,
+                 size = 100, location = NA_character_, repo_url = NA_character_)
+    )
+    comp_w <- tdc$.tdc_check_components(f_weak, readme_sections = character(0), rules = rules)
+    for (ans in c("yes", "unclear")) {
+      res_w <- tdc$.tdc_check_ethics_docs(ans, comp_w$paths, f_weak, list(), rules)
+      expect_equal(res_w$status[res_w$item == "consent"], "manual", info = paste(ans, weak_path))
+    }
+  }
+  # Negative/withdrawal/informational consent docs alone (without materials) also stay manual
+  for (solo_path in c("admin/NotSignedConsentForm.pdf",
+                      "admin/ConsentWithdrawal.pdf",
+                      "admin/ConsentInformationSheet.pdf",
+                      "admin/NoConsent.pdf")) {
+    f_solo <- rbind(
+      f[7, , drop = FALSE],
+      data.frame(path = solo_path, name = basename(solo_path), ext = "pdf",
+                 data_type = "documentation", doc_role = NA_character_,
+                 size = 100, location = NA_character_, repo_url = NA_character_)
+    )
+    comp_s <- tdc$.tdc_check_components(f_solo, readme_sections = character(0), rules = rules)
+    res_s <- tdc$.tdc_check_ethics_docs("yes", comp_s$paths, f_solo, list(), rules)
+    expect_equal(res_s$status[res_s$item == "consent"], "manual", info = solo_path)
+  }
+})
+
 test_that(".tdc_read_doc: tdc.bibr_fallback = FALSE never sends a PDF to bibr", {
   # GROBID fails; bibr must not be called with the option off, and is called
   # (as before) with it on. Both are replaced, so nothing goes online.

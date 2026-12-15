@@ -57,6 +57,15 @@
   is_code <- files$data_type %in% "code"
   is_readme <- files$doc_role %in% "readme"
   is_doc <- files$data_type %in% "documentation" & !is_readme
+  # Participant-facing consent forms (e.g. Qualtrics survey PDFs in Materials/)
+  # are classified as `materials` by metacheck (which Psych-DS relies on). Allow
+  # document files in `materials` for `consent` only when the path explicitly
+  # mentions consent/toestemming (not standalone "informed", which would match
+  # stimuli like Materials/InformedChoice.pdf), and gate them to manual review
+  # in .tdc_check_ethics_docs().
+  is_consent_doc <- is_doc | (files$data_type %in% "materials" &
+                                files$ext %in% c("pdf", "doc", "docx", "odt", "rtf", "txt", "md") &
+                                grepl("consent|toestemming", files$path, ignore.case = TRUE))
   document_groups <- c("Scientific documents", "Administrative documents")
 
   # Exclude administrative documents (e.g. Materials/RawConsentForm.pdf) from
@@ -118,7 +127,10 @@
     if (!is.null(m$data_type)) hit <- hit | (files$data_type %in% unlist(m$data_type))
     if (!is.null(m$exts)) hit <- hit | (files$ext %in% tolower(unlist(m$exts)))
     # documents are found among the files metacheck classifies as documentation
-    if (comp$group %in% document_groups) hit <- hit & is_doc
+    # (plus document-format files in `materials` for `consent` only)
+    if (comp$group %in% document_groups) {
+      hit <- hit & if (comp$id == "consent") is_consent_doc else is_doc
+    }
     # data is never code or the README, and each data file is in one component
     if (comp$group == "Data") hit <- data_of %in% comp$id
     # the README counts only at the top of the package (see section 1.2)
@@ -154,6 +166,8 @@
       else comp$description
     } else if (!found || length(matched) == 0) {
       if (in_readme) "Described in the README." else ""
+    } else if (comp$id == "consent" && all(files$data_type[hit] %in% "materials")) {
+      "In study materials; check in section 1.3 whether signed consent forms are included."
     } else ""
     list(row = data.frame(component = comp$id, group = comp$group, title = comp$title,
                           found = if (comp$required == "not_expected" && !found) "not expected"
