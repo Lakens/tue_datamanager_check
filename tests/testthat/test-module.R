@@ -32,9 +32,15 @@ test_that("tue_datamanager_check runs on a package", {
   expect_equal(st[["code_runs"]], "na")           # run_code = FALSE
   expect_equal(out$traffic_light, "red")
   expect_equal(out$human_participants$answer, "no")
-  # without a local model, no revised README is written, and the report says why
-  expect_null(out$readme_revised)
-  expect_length(list.files(revised), 0)
+  # without a local model, a deterministic template-structured README draft is
+  # written (with [TO ADD] markers and honest non-AI labelling)
+  expect_type(out$readme_revised, "character")
+  expect_match(out$readme_revised, "1\\. GENERAL INFORMATION")
+  expect_match(out$readme_revised, "Project or Paper Title : Reading study", fixed = TRUE)
+  expect_match(out$readme_revised, "[TO ADD]", fixed = TRUE)
+  expect_length(list.files(revised), 1)
+  expect_false(any(grepl("written by AI", out$report, ignore.case = TRUE)))
+  expect_true(any(grepl("drafted from the TU/e template", out$report, ignore.case = TRUE)))
 
   r <- out$report
   for (h in c("#### 1.1 Components and structure", "#### 1.2 README",

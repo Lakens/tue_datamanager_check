@@ -291,6 +291,7 @@
   "placeholders": [
     "<(?!/?(?:a|abbr|b|blockquote|br|center|code|details|div|em|font|h[1-6]|hr|i|img|kbd|li|ol|p|pre|small|span|strong|sub|summary|sup|table|td|th|tr|u|ul)[\\s/>])(?!(?:https?|ftp)://|mailto:)(?![^<>\\s]*@)[A-Za-z][^<>\\n]{1,600}[^<>\\s]>",
     "(?-i:\\[(?:YYYY(?:-MM(?:-DD)?)?|NAME|FILE ?NAME|DATE|TITLE|E-?MAIL|DOI|URL|AUTHOR|ORCID|INSTITUTION|AFFILIATION)\\])",
+    "\\[(?:TO ADD|TO DO)(?:[:][^\\]]*)?\\]",
     "lorem ipsum",
     "(?-i:\\b(?:TODO|TBD)\\b)"
   ]

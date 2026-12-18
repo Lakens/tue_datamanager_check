@@ -178,7 +178,8 @@ tue_datamanager_check <- function(paper, local_path = NULL,
   rd <- tryCatch(
     .tdc_check_readme(readme, files, folders, rules, pkg_info = pkg_info,
                       revised_file = file.path(readme_revised_dir, paste0(pkg_name, "_README_revised.txt")),
-                      struct_files = struct_files, listing_incomplete = listing_incomplete),
+                      struct_files = struct_files, listing_incomplete = listing_incomplete,
+                      pkg_path = unique(stats::na.omit(c(pkg$root, pkg$path)))),
     error = function(e) {
       list(items = rbind(.tdc_check_readme_exists(readme, rules, listing_incomplete = listing_incomplete),
                          .tdc_check_failed("readme_template", "1.2", "README follows the TU/e template", e,
