@@ -98,14 +98,19 @@ test_that(".tdc_safe_unzip rejects unsafe paths, duplicate targets, warnings, an
   )
 
   # Duplicate normalised or case-colliding member destinations fail loudly
+  # (names that differ only in capitals are two files on Linux: refused only
+  # where one would overwrite the other, on Windows and macOS)
+  one_case <- .Platform$OS.type == "windows" || identical(unname(Sys.info()[["sysname"]]), "Darwin")
   for (pair in list(c("ok/file.txt", "ok/./file.txt"), c("ok/Data.csv", "ok/data.csv"))) {
+    refused <- one_case || !identical(pair, c("ok/Data.csv", "ok/data.csv"))
     testthat::with_mocked_bindings(
       unzip = function(zipfile, list = FALSE, ...) {
         if (isTRUE(list)) data.frame(Name = pair, Length = c(4, 4))
         else stop("should not extract")
       },
       .package = "utils",
-      expect_error(tdc$.tdc_safe_unzip(bad_zip, withr::local_tempdir()), "duplicate member paths")
+      expect_error(tdc$.tdc_safe_unzip(bad_zip, withr::local_tempdir()),
+                   if (refused) "duplicate member paths" else "should not extract")
     )
   }
 
@@ -708,4 +713,29 @@ test_that("archive_file_path, nested archive identity matching, source_file CSV 
   ans <- tdc$.tdc_llm("hello", "prompt")
   expect_false(grepl("SECRET_INTERNAL_TRACEBACK", attr(ans, "why") %||% "", fixed = TRUE))
   expect_equal(attr(ans, "why"), "the local AI model did not return an answer")
+})
+
+test_that("file names of a zip that are not UTF-8 are read as the zip format's code page 437", {
+  e_acute <- rawToChar(as.raw(0x82))   # "é" in code pages 437 and 850
+  bad <- paste0("raw_data/donn", e_acute, "es.csv")
+  expect_false(validUTF8(bad))
+  out <- tdc$.tdc_zip_names_utf8(c("README.txt", bad, "../x"))
+  expect_true(all(validUTF8(out)))
+  expect_equal(out, c("README.txt", "raw_data/donn\u00e9es.csv", "../x"))
+  # valid names, also with accented letters, are left as they are
+  expect_equal(tdc$.tdc_zip_names_utf8("donn\u00e9es.csv"), "donn\u00e9es.csv")
+
+  # unpacked byte for byte on Linux and macOS, such files get the read names
+  skip_on_os("windows")
+  dir <- withr::local_tempdir()
+  folder <- file.path(dir, paste0("d", e_acute, "t"))
+  dir.create(folder)
+  skip_if_not(file.create(file.path(folder, paste0("a", e_acute, ".csv"))), "the file system refuses such names")
+  file.create(file.path(dir, "plain.txt"))
+  tdc$.tdc_rename_to_utf8(dir)
+  expect_setequal(list.files(dir, recursive = TRUE), c("d\u00e9t/a\u00e9.csv", "plain.txt"))
+  # a name that is already taken is refused
+  dir2 <- withr::local_tempdir()
+  file.create(file.path(dir2, paste0("a", e_acute)), file.path(dir2, "a\u00e9"))
+  expect_error(tdc$.tdc_rename_to_utf8(dir2), "could not be read")
 })

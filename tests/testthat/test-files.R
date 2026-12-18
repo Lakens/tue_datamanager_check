@@ -383,7 +383,7 @@ test_that("unfetched remote files trigger manual status instead of false passes"
   fmt <- tdc$.tdc_check_formats(pdf_rem, tdc$.tdc_zip_members(pdf_rem), rules)
   expect_equal(fmt$findings$status, "manual")
   expect_equal(fmt$item$status, "manual")
-  expect_match(fmt$item$found, "could not be inspected inside \\(not downloaded\\)")
+  expect_match(fmt$item$found, "could not be inspected inside \\(not downloaded, or too large to be unpacked here\\)")
   expect_false(grepl("not on TU/e's list", fmt$item$found, fixed = TRUE))
 
   # Remote single-tar archive says "tar archive", not "zip archive", and duplicate basenames count both
