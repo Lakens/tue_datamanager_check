@@ -337,8 +337,28 @@
 
 # -- the ERB approval letter and the signed informed consent forms ------------
 
-# Names that say a consent form is blank.
-.tdc_blank_re <- "(?<![a-z])(?:templates?|blank|empty|examples?|samples?|leeg|voorbeeld|sjabloon)(?![a-z])"
+# Names/folders that say a consent form is blank, a template, or unsigned.
+.tdc_blank_re <- paste0(
+  "(?<![a-z])(?:templates?|blank|empty|examples?|samples?|unsigned|unfilled|",
+  "not[ _-]?signed|non[ _-]?signed|niet[ _-]?ondertekend|niet[ _-]?getekend|",
+  "leeg|voorbeeld|sjabloon|ongetekend)(?![a-z])"
+)
+# Names/folders indicating non-signed, negative, withdrawal, or informational
+# consent documents that cannot stand in for signed consent forms.
+.tdc_non_signed_consent_re <- paste0(
+  "(?<![a-z])(?:information[ _-]?letters?|information[ _-]?sheets?|",
+  "info[ _-]?sheets?|info[ _-]?letters?|participant[ _-]?info(?:rmation)?|",
+  "informatiebrief|informatieblad|no[ _-]?consent|without[ _-]?consent|",
+  "non[ _-]?consent|geen[ _-]?toestemming|withdraw(?:al|n)?|revok(?:ed|e)|",
+  "opt[ _-]?out|refus(?:al|ed)|declin(?:ed|e))(?![a-z])"
+)
+# Affirmative, non-negated evidence of signed/completed consent (evaluated on
+# space-normalised tokens via .tdc_comp_tokens()).
+.tdc_signed_consent_re <- paste0(
+  "(?<![a-z])(?<!^not )(?<![^a-z]not )(?<!^non )(?<![^a-z]non )",
+  "(?<!^un )(?<![^a-z]un )(?<!^no )(?<![^a-z]no )(?<!^niet )(?<![^a-z]niet )",
+  "(?:signed|ondertekend|getekend|completed|executed|collected)(?![a-z])"
+)
 
 # Two checklist rows: the ERB letter (component "ethics") and the signed
 # consent forms (component "consent"), from the files the components table
@@ -352,20 +372,54 @@
   cov_incomplete <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
   one <- function(id, title, what) {
     found <- paths[[id]] %||% character(0)
-    ext <- files$ext[match(found, files$path)]
+    idx <- match(found, files$path)
+    ext <- files$ext[idx]
     not_pdf <- found[!ext %in% "pdf"]
-    blank <- if (id == "consent") found[grepl(.tdc_blank_re, .tdc_norm_name(basename(found)), ignore.case = TRUE, perl = TRUE)] else character(0)
+    norm_paths <- if (length(found)) paste(.tdc_norm_name(found), .tdc_norm_name(.tdc_decamel(found))) else character(0)
+    blank <- if (id == "consent" && length(found)) {
+      found[grepl(.tdc_blank_re, norm_paths, ignore.case = TRUE, perl = TRUE)]
+    } else character(0)
+    in_materials <- if (id == "consent" && "data_type" %in% names(files)) {
+      found[files$data_type[idx] %in% "materials"]
+    } else character(0)
+    in_materials <- setdiff(in_materials, blank)
     if (length(found)) {
+      blank_problem <- length(blank) && answer != "no"
+      # Non-blank, non-materials documents that explicitly name consent and are
+      # not informational, negative, or withdrawal documents.
+      cand_consent <- if (id == "consent") {
+        cand <- setdiff(found, c(blank, in_materials))
+        if (length(cand)) {
+          cnorm <- paste(.tdc_norm_name(cand), .tdc_norm_name(.tdc_decamel(cand)))
+          has_word <- grepl("consent|toestemming", cnorm, ignore.case = TRUE, perl = TRUE)
+          is_non_signed <- grepl(.tdc_non_signed_consent_re, cnorm, ignore.case = TRUE, perl = TRUE)
+          cand[has_word & !is_non_signed]
+        } else character(0)
+      } else found
+      # To override a materials consent warning, require affirmative,
+      # non-negated evidence of signed/completed consent forms.
+      signed_consent <- if (id == "consent" && length(cand_consent)) {
+        ctok <- .tdc_comp_tokens(cand_consent)
+        cand_consent[grepl(.tdc_signed_consent_re, ctok, ignore.case = TRUE, perl = TRUE)]
+      } else character(0)
+      mat_problem <- length(in_materials) && !length(signed_consent) && answer != "no"
+      weak_problem <- id == "consent" && !blank_problem && !mat_problem && !length(cand_consent) && answer != "no"
       status <- .tdc_worst(c("pass",
                              if (length(not_pdf)) .tdc_sev(rules, "ethics-wrong-format"),
-                             if (length(blank) && answer != "no") .tdc_sev(rules, "consent-blank-template")))
-      blank_problem <- length(blank) && answer != "no"
+                             if (blank_problem || mat_problem || weak_problem) .tdc_sev(rules, "consent-blank-template")))
       found_txt <- c(sprintf("Found: %s.", .tdc_list(.tdc_inline_code(found), 5)),
                      if (length(not_pdf)) sprintf("Not PDF, as asked: %s.", .tdc_list(.tdc_inline_code(not_pdf), 5)),
-                     if (blank_problem) sprintf("%s look%s like a blank form.",
-                                                .tdc_list(.tdc_inline_code(blank), 5), if (length(blank) == 1) "s" else ""))
+                     if (blank_problem) sprintf("%s look%s like a blank or unsigned form.",
+                                                .tdc_list(.tdc_inline_code(blank), 5), if (length(blank) == 1) "s" else ""),
+                     if (mat_problem) sprintf("%s %s in the study materials and look%s like the form shown to participants rather than signed consent forms.",
+                                              .tdc_list(.tdc_inline_code(in_materials), 5),
+                                              if (length(in_materials) == 1) "is" else "are",
+                                              if (length(in_materials) == 1) "s" else ""),
+                     if (weak_problem) sprintf("%s do%s not clearly look like signed consent forms; check by hand.",
+                                               .tdc_list(.tdc_inline_code(found), 5), if (length(found) == 1) "es" else ""))
       todo <- c(if (length(not_pdf)) sprintf("Save %s as PDF.", if (length(not_pdf) == 1) "it" else "them"),
-                if (blank_problem) "Add the signed forms.")
+                if (blank_problem || weak_problem) "Add the signed forms.",
+                if (mat_problem) "Add the signed consent forms, or explain in the README how consent was recorded digitally.")
       return(.tdc_item(id, "1.3", title, status, found_txt, todo))
     }
     if (answer == "no") {
