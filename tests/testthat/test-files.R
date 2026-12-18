@@ -363,4 +363,110 @@ test_that(".tdc_check_zipped", {
   out <- tdc$.tdc_check_zipped(list(zipped = FALSE), files_of(c("a.csv", "data/b.7z")), rules)
   expect_equal(out$item$status, "fail")
   expect_match(out$item$detail, "data/b.7z")
+
+  # Remote single-zip deposit peeked by repo_check
+  rem1 <- files_of(c("bundle.zip/a.mp4", "bundle.zip/b.mp4"))
+  rem1$archive_url <- "https://data.4tu.nl/bundle.zip"
+  z1 <- tdc$.tdc_check_zipped(list(zipped = FALSE, remote = TRUE), rem1, rules)
+  expect_equal(z1$item$status, "fail")
+  expect_match(z1$item$found, "holds the package as one zip archive: `bundle.zip`", fixed = TRUE)
+
+  # Single-file gzip compression uses "compressed file" wording
+  gz <- tdc$.tdc_check_zipped(list(zipped = FALSE), files_of("data.csv.gz"), rules)
+  expect_equal(gz$item$status, "fail")
+  expect_match(gz$item$found, "1 compressed file")
+})
+
+test_that("unfetched remote files trigger manual status instead of false passes", {
+  # Format requirement check on undownloaded PDF -> manual (not pass) with accurate wording
+  pdf_rem <- files_of("paper.pdf", data_type = "documentation", location = NA_character_)
+  fmt <- tdc$.tdc_check_formats(pdf_rem, tdc$.tdc_zip_members(pdf_rem), rules)
+  expect_equal(fmt$findings$status, "manual")
+  expect_equal(fmt$item$status, "manual")
+  expect_match(fmt$item$found, "could not be inspected inside \\(not downloaded\\)")
+  expect_false(grepl("not on TU/e's list", fmt$item$found, fixed = TRUE))
+
+  # Remote single-tar archive says "tar archive", not "zip archive", and duplicate basenames count both
+  tar_rem <- files_of("bundle.tar/a.csv")
+  tar_rem$archive_url <- "https://example.org/bundle.tar"
+  tar_rem$archive_format <- "tar"
+  zt <- tdc$.tdc_check_zipped(list(zipped = FALSE, remote = TRUE), tar_rem, rules)
+  expect_match(zt$item$found, "one tar archive: `bundle.tar`", fixed = TRUE)
+
+  dup_arch <- files_of(c("data.zip/a.csv", "data.zip/b.csv"))
+  dup_arch$archive_url <- c("https://example.org/1/data.zip", "https://example.org/2/data.zip")
+  zd <- tdc$.tdc_check_zipped(list(zipped = FALSE, remote = TRUE), dup_arch, rules)
+  expect_match(zd$item$found, "holds 2 archives")
+
+  # code_runs never passes on inconclusive outcomes (not_downloaded, docker_failed, unknown)
+  for (oc in c("not_downloaded", "docker_failed", "needs_internet", "mystery_outcome")) {
+    rp_inc <- list(traffic_light = "yellow", report = "",
+                   run_results = data.frame(file_name = "a.R", outcome = oc, error = ""))
+    expect_equal(tdc$.tdc_check_code_runs(rp_inc, TRUE, rules)$item$status, "manual", info = oc)
+  }
+
+  # Missing codebook triggers manual instead of "No codebook was found"
+  acq_cb <- list(mode = "remote", n_data_listed = 1L, n_data_missing = 0L,
+                 n_codebook_missing = 1L, listing_incomplete = FALSE)
+  expect_equal(tdc$.tdc_check_codebook_columns(NULL, rules, acq = acq_cb)$item$status, "manual")
+
+  # Content checks gated when data or code files were not downloaded
+  acq_miss <- list(mode = "remote", n_data_listed = 3L, n_data_missing = 2L,
+                   n_code_listed = 2L, n_code_missing = 1L)
+  expect_equal(tdc$.tdc_check_data_readable(character(0), NULL, rules, acq = acq_miss)$item$status, "manual")
+  empty_pd <- data.frame(path = character(0), column = character(0), kind = character(0), status = character(0))
+  expect_equal(tdc$.tdc_check_personal_data(empty_pd, 1L, acq = acq_miss)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_missing_units(list(previews = list()), files_of("a.csv"), "", rules, acq = acq_miss)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_codebook_columns(NULL, rules, acq = acq_miss)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_code(list(traffic_light = "green"), rules, acq = acq_miss)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_code_runs(NULL, TRUE, rules, acq = acq_miss)$item$status, "manual")
+})
+
+test_that("listing_incomplete, non-runnable code_runs, CSV truncation, and report-literal escaping work", {
+  # Partial listing prevents false passes and false absence fails across checks
+  clean_files <- files_of(c("data/a.csv"), data_type = "data")
+  expect_equal(tdc$.tdc_check_depth(clean_files, "data", rules, listing_incomplete = TRUE)$status, "manual")
+  expect_equal(tdc$.tdc_check_layout(clean_files, "data", rules, listing_incomplete = TRUE)$status, "manual")
+  expect_equal(tdc$.tdc_check_classification(clean_files, rules, listing_incomplete = TRUE)$status, "manual")
+  expect_equal(tdc$.tdc_check_formats(clean_files, tdc$.tdc_zip_members(clean_files), rules, listing_incomplete = TRUE)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_formats(clean_files, tdc$.tdc_zip_members(clean_files), rules, opaque_archives = "data/bundle.tar.gz")$item$status, "manual")
+  expect_equal(tdc$.tdc_check_name_characters(clean_files, "data", rules, listing_incomplete = TRUE)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_name_conventions(clean_files, "data", rules, listing_incomplete = TRUE)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_junk(NULL, character(0), rules, listing_incomplete = TRUE)$item$status, "manual")
+  expect_equal(tdc$.tdc_check_zipped(list(zipped = FALSE), clean_files, rules, listing_incomplete = TRUE)$item$status, "manual")
+  # Observed archive still fails even when listing is incomplete
+  expect_equal(tdc$.tdc_check_zipped(list(zipped = FALSE), files_of("a.zip"), rules, listing_incomplete = TRUE)$item$status, "fail")
+  # Missing ethics/consent on confirmed human participants is manual (not fail) when listing is incomplete
+  eth_inc <- tdc$.tdc_check_ethics_docs("yes", list(), clean_files, list(), rules, listing_incomplete = TRUE)
+  expect_equal(eth_inc$status, c("manual", "manual"))
+
+  # code_runs returns "na" (not green "0 of 0") when only non-standalone outcomes exist
+  rp_helper <- list(traffic_light = "green", report = "",
+                    run_results = data.frame(file_name = c("helpers.R", "empty.R"),
+                                             outcome = c("defines_functions", "empty"),
+                                             error = c("", "")))
+  cr_helper <- tdc$.tdc_check_code_runs(rp_helper, TRUE, rules)
+  expect_equal(cr_helper$item$status, "na")
+  expect_false(grepl("0 of 0", cr_helper$item$found, fixed = TRUE))
+
+  # CSV row truncation in .tdc_raw_table records truncated attribute and gates missing_values
+  big_csv <- withr::local_tempfile(fileext = ".csv")
+  writeLines(c("a,b", paste0(1:5, ",", 1:5)), big_csv)
+  f_big <- files_of("big.csv", data_type = "data", location = big_csv)
+  raw_trunc <- tdc$.tdc_raw_table(f_big[1, ], data.frame(a = 1:5), max_rows = 3L)
+  expect_equal(nrow(raw_trunc), 3L)
+  expect_true(isTRUE(attr(raw_trunc, "truncated")))
+
+  # Untrusted names/errors containing backticks and HTML tags are safely escaped
+  evil_name <- "bad`name<img src=x>.csv"
+  nc_evil <- tdc$.tdc_check_name_characters(files_of(evil_name), character(0), rules)
+  expect_identical(nc_evil$table$Name, "``bad`name<img src=x>.csv``")
+  expect_match(nc_evil$table$Problem, "`` ` ``", fixed = TRUE)
+  rp_evil <- list(traffic_light = "yellow", report = "",
+                  run_results = data.frame(file_name = "a`b.R", outcome = "errored",
+                                           error = "Error: <script>alert(1)</script> [link](http://x)"))
+  cr_evil <- tdc$.tdc_check_code_runs(rp_evil, TRUE, rules)
+  expect_false(grepl("<script>", cr_evil$item$found, fixed = TRUE))
+  expect_match(cr_evil$item$found, "&lt;script&gt;", fixed = TRUE)
+  expect_match(cr_evil$item$found, "``a`b.R``", fixed = TRUE)
 })

@@ -24,6 +24,11 @@ test_that("tue_datamanager_check runs on a package", {
   expect_equal(st[["missing_values"]], "warn")    # empty cells and NA
   expect_equal(st[["ethics"]], "na")              # no people (the data steward)
   expect_equal(st[["zipped"]], "pass")
+  expect_equal(st[["data_readable"]], "pass")
+  expect_equal(st[["personal_data"]], "pass")
+  expect_equal(out$acquisition$n_data_missing, 0L)
+  expect_length(out$acquisition$memory_stopped, 0L)
+  expect_length(out$acquisition$previews_partial, 0L)
   expect_equal(st[["code_runs"]], "na")           # run_code = FALSE
   expect_equal(out$traffic_light, "red")
   expect_equal(out$human_participants$answer, "no")

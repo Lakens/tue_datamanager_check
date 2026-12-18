@@ -62,6 +62,7 @@
 .tdc_check_failed <- function(id, section, title, error, what = "This check") {
   msg <- if (inherits(error, "condition")) conditionMessage(error) else as.character(error)
   msg <- sub("[.[:space:]]+$", "", trimws(gsub("[[:space:]]+", " ", paste(msg, collapse = " "))))
+  msg <- .tdc_escape_md_text(msg)
   .tdc_item(id, section, title, "manual",
             sprintf("%s could not be completed, because of an error: %s.", what, msg),
             c("Check this by hand.",
@@ -121,4 +122,44 @@
 # The folder levels of a relative path ("a/b/c.csv" has 2).
 .tdc_depth <- function(path) {
   lengths(regmatches(path, gregexpr("/", path, fixed = TRUE)))
+}
+
+# Render untrusted names/URLs/identifiers safely as Markdown inline code spans:
+# replaces control characters/newlines with spaces, chooses a backtick delimiter
+# strictly longer than any run of backticks in the string, and adds CommonMark
+# space padding when needed so untrusted names can never break out of the span.
+.tdc_inline_code <- function(x) {
+  vapply(as.character(x), function(s) {
+    if (is.na(s)) return("``")
+    s <- gsub("[[:cntrl:]]+", " ", s)
+    m <- regmatches(s, gregexpr("`+", s, perl = TRUE))[[1]]
+    n <- if (length(m)) max(nchar(m)) else 0L
+    delim <- strrep("`", n + 1L)
+    pad <- startsWith(s, "`") || endsWith(s, "`") ||
+      (nzchar(s) && (startsWith(s, " ") || endsWith(s, " ")))
+    if (pad) paste0(delim, " ", s, " ", delim) else paste0(delim, s, delim)
+  }, character(1), USE.NAMES = FALSE)
+}
+
+# Escape untrusted plain text (quotes, error messages, extracted labels) for
+# safe interpolation into Pandoc/Quarto Markdown outside code spans: strips
+# control characters and neutralises HTML angle brackets, backticks and
+# Markdown link/bracket delimiters.
+.tdc_escape_md_text <- function(x) {
+  vapply(as.character(x), function(s) {
+    if (is.na(s)) return("")
+    s <- gsub("[[:cntrl:]]+", " ", s)
+    s <- gsub("<", "&lt;", s, fixed = TRUE)
+    s <- gsub(">", "&gt;", s, fixed = TRUE)
+    s <- gsub("`", "\\`", s, fixed = TRUE)
+    s <- gsub("[", "\\[", s, fixed = TRUE)
+    gsub("]", "\\]", s, fixed = TRUE)
+  }, character(1), USE.NAMES = FALSE)
+}
+
+# Strip query parameters and fragments from a provenance URL before displaying
+# it in a report, so tokens or secrets in a URL query are never echoed.
+.tdc_clean_url <- function(url) {
+  if (is.null(url) || length(url) != 1L || is.na(url)) return("")
+  sub("[?#].*$", "", gsub("[[:cntrl:]]+", "", as.character(url)))
 }

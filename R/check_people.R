@@ -206,11 +206,12 @@
   list(answer = answer, quote = quote, source = source)
 }
 
-# Shortened for a summary line.
+# Shortened and Markdown-escaped for a summary line.
 .tdc_short_quote <- function(x, n = 160) {
   if (!length(x) || is.na(x[[1]])) return("")
   x <- gsub("\\s+", " ", trimws(x))
-  if (nchar(x) > n) paste0(substr(x, 1, n - 1), "…") else x
+  if (nchar(x) > n) x <- paste0(substr(x, 1, n - 1), "…")
+  .tdc_escape_md_text(x)
 }
 
 # Whether people took part or personal data was used. `paper` is the paper
@@ -267,12 +268,13 @@
     read <- "the data"
     by_file <- vapply(split(personal, factor(personal$path, unique(personal$path))), function(d) {
       cols <- d$column[nzchar(d$column)]
-      if (length(cols)) sprintf("%s in `%s`", .tdc_list(paste0("`", cols, "`"), 4), d$path[[1]]) else sprintf("`%s`", d$path[[1]])
+      if (length(cols)) sprintf("%s in %s", .tdc_list(cols, 4), d$path[[1]]) else d$path[[1]]
     }, character(1))
     return(out("yes", sprintf("the data (%s)", .tdc_list(by_file, 2)), "",
                c(sprintf("The data holds personal data or demographic columns: %s.",
-                         .tdc_list(sprintf("%s (`%s`%s)", personal$kind, personal$path,
-                                           ifelse(nzchar(personal$column), sprintf(", column `%s`", personal$column), "")), 5)),
+                         .tdc_list(sprintf("%s (%s%s)", .tdc_escape_md_text(personal$kind),
+                                           .tdc_inline_code(personal$path),
+                                           ifelse(nzchar(personal$column), sprintf(", column %s", .tdc_inline_code(personal$column)), "")), 5)),
                  if (isFALSE(human_participants)) "This overrules the answer given to the module (`human_participants = FALSE`): personal data in the data always counts.")))
   }
 
@@ -295,22 +297,23 @@
     for (i in seq_len(nrow(use))) {
       rd <- .tdc_read_doc(use[i, ], file.path(out_dir, sprintf("doc%d.json", i)))
       if (is.null(rd$paper)) {
-        not_read <- c(not_read, sprintf("`%s` (%s)", use$path[[i]], rd$why))
+        not_read <- c(not_read, sprintf("%s (%s)", .tdc_inline_code(use$path[[i]]), .tdc_escape_md_text(rd$why)))
         next
       }
-      add_paper(sprintf("`%s`", use$path[[i]]), rd$paper, max_chars = 20000 %/% nrow(use))
-      read <- c(read, sprintf("`%s` (%s)", use$path[[i]], rd$how))
+      add_paper(use$path[[i]], rd$paper, max_chars = 20000 %/% nrow(use))
+      read <- c(read, sprintf("%s (%s)", use$path[[i]], rd$how))
     }
     docs_note <- c(
       if (length(not_read)) sprintf("Not read: %s.", paste(not_read, collapse = "; ")),
       if (nrow(docs) > max_docs) sprintf("Not read, because at most %d documents are read: %s.", max_docs,
-                                         .tdc_list(paste0("`", docs$path[-seq_len(max_docs)], "`"), 5)))
+                                         .tdc_list(.tdc_inline_code(docs$path[-seq_len(max_docs)]), 5)))
   }
   if (length(live)) {
     name <- names(live)[[1]]
+    name_md <- if (grepl("^the ", name)) sub("^the", "The", name) else .tdc_inline_code(name)
     return(out("yes", name, live[[1]][[1]],
                c(sprintf("%s describes data collection from people (found by metacheck's ethics_check).",
-                         sub("^the", "The", name)), docs_note)))
+                         name_md), docs_note)))
   }
 
   # 5. the LLM, on the texts and the file and folder names
@@ -324,9 +327,11 @@
   if (!length(ai)) {
     return(out("unclear", "", "",
                c(sprintf("No AI judgement (%s), and no data collection from people was found in %s.",
-                         attr(ai, "why"), .tdc_list(read, 6)), docs_note)))
+                         .tdc_escape_md_text(attr(ai, "why") %||% "the local AI model did not return an answer"),
+                         .tdc_list(.tdc_escape_md_text(read), 6)), docs_note)))
   }
-  how <- sprintf("Judged by the AI (%s) from %s.", metacheck::llm_model(), .tdc_list(read, 6))
+  how <- sprintf("Judged by the AI (%s) from %s.", .tdc_escape_md_text(metacheck::llm_model()),
+                 .tdc_list(.tdc_escape_md_text(read), 6))
   out(ai$answer, ai$source, ai$quote, c(how, docs_note))
 }
 
@@ -339,8 +344,12 @@
 # consent forms (component "consent"), from the files the components table
 # found, the answer on people, and ethics statements found in the texts (an
 # approval only mentioned in a text is no letter).
-.tdc_check_ethics_docs <- function(answer, paths, files, ethics_statements, rules) {
+.tdc_check_ethics_docs <- function(answer, paths, files, ethics_statements, rules,
+                                   listing_incomplete = FALSE, opaque_archives = character(0)) {
   mentioned <- unlist(ethics_statements)
+  opaque_archives <- unique(as.character(opaque_archives))
+  opaque_archives <- opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)]
+  cov_incomplete <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
   one <- function(id, title, what) {
     found <- paths[[id]] %||% character(0)
     ext <- files$ext[match(found, files$path)]
@@ -351,10 +360,10 @@
                              if (length(not_pdf)) .tdc_sev(rules, "ethics-wrong-format"),
                              if (length(blank) && answer != "no") .tdc_sev(rules, "consent-blank-template")))
       blank_problem <- length(blank) && answer != "no"
-      found_txt <- c(sprintf("Found: %s.", .tdc_list(paste0("`", found, "`"), 5)),
-                     if (length(not_pdf)) sprintf("Not PDF, as asked: %s.", .tdc_list(paste0("`", not_pdf, "`"), 5)),
+      found_txt <- c(sprintf("Found: %s.", .tdc_list(.tdc_inline_code(found), 5)),
+                     if (length(not_pdf)) sprintf("Not PDF, as asked: %s.", .tdc_list(.tdc_inline_code(not_pdf), 5)),
                      if (blank_problem) sprintf("%s look%s like a blank form.",
-                                                .tdc_list(paste0("`", blank, "`"), 5), if (length(blank) == 1) "s" else ""))
+                                                .tdc_list(.tdc_inline_code(blank), 5), if (length(blank) == 1) "s" else ""))
       todo <- c(if (length(not_pdf)) sprintf("Save %s as PDF.", if (length(not_pdf) == 1) "it" else "them"),
                 if (blank_problem) "Add the signed forms.")
       return(.tdc_item(id, "1.3", title, status, found_txt, todo))
@@ -366,6 +375,18 @@
       sprintf("An approval is mentioned (\"%s\").", .tdc_short_quote(mentioned[[1]], 120))
     }
     why <- if (!is.null(mention)) "The letter itself must be in the package."
+    if (cov_incomplete) {
+      msg <- if (isTRUE(listing_incomplete)) {
+        "Not found in the listed files, but the repository listing is incomplete."
+      } else {
+        sprintf("Not found in the files listed, and contents of %d archive%s could not be listed completely (%s).",
+                length(opaque_archives), if (length(opaque_archives) == 1L) "" else "s",
+                .tdc_list(.tdc_inline_code(opaque_archives), 3))
+      }
+      return(.tdc_item(id, "1.3", title, "manual",
+                       c(msg, mention),
+                       sprintf("Check the full package locally; if missing, add %s (PDF).", what), why))
+    }
     if (answer == "yes") {
       return(.tdc_item(id, "1.3", title, .tdc_sev(rules, "ethics-missing"),
                        c("Not found.", mention), sprintf("Add %s (PDF).", what), why))

@@ -41,7 +41,7 @@
   metacheck::llm_use(TRUE)
   on.exit(metacheck::llm_use(before), add = TRUE)
   ans <- tryCatch(metacheck::llm(text, prompt, type = type, params = params), error = function(e) e)
-  if (inherits(ans, "error")) return(structure(list(), why = conditionMessage(ans)))
+  if (inherits(ans, "error")) return(structure(list(), why = "the local AI model did not return an answer"))
   ans
 }
 
@@ -61,21 +61,32 @@
        at_top = cand$at_top[[1]], text_format = cand$text_format[[1]])
 }
 
-.tdc_check_readme_exists <- function(readme, rules) {
+.tdc_check_readme_exists <- function(readme, rules, listing_incomplete = FALSE) {
   title <- "README at the top (TXT or MD)"
   if (is.null(readme)) {
+    if (isTRUE(listing_incomplete)) {
+      return(.tdc_item("readme_exists", "1.2", title, "manual",
+                       "No README was found in the files listed, but the repository listing is incomplete.",
+                       "Check the repository directly to verify that a README.txt or README.md is at the top."))
+    }
     return(.tdc_item("readme_exists", "1.2", title, .tdc_sev(rules, "readme-missing"),
                      "The package has no README.", "Add a README.txt or README.md at the top.",
                      "It is the first file others open to understand the package."))
   }
   if (readme$ok) {
     return(.tdc_item("readme_exists", "1.2", title, "pass",
-                     sprintf("`%s` is at the top of the package.", readme$path)))
+                     sprintf("%s is at the top of the package.", .tdc_inline_code(readme$path))))
   }
   problems <- c(if (!readme$at_top) "not at the top of the package",
                 if (!readme$text_format) "not plain text or Markdown")
+  if (isTRUE(listing_incomplete)) {
+    return(.tdc_item("readme_exists", "1.2", title, "manual",
+                     sprintf("The listed README (%s) is %s, and the repository listing is incomplete.",
+                             .tdc_inline_code(readme$path), paste(problems, collapse = " and ")),
+                     "Check the repository directly to verify that a README.txt or README.md is at the top."))
+  }
   .tdc_item("readme_exists", "1.2", title, .tdc_sev(rules, "readme-not-top-or-text"),
-            sprintf("The only README (`%s`) is %s.", readme$path, paste(problems, collapse = " and ")),
+            sprintf("The only README (%s) is %s.", .tdc_inline_code(readme$path), paste(problems, collapse = " and ")),
             "Put a README.txt or README.md at the top.")
 }
 
@@ -167,8 +178,9 @@
 # `files` and `folders` as in the module; `pkg_info` is a text describing the
 # package for the revised README; `revised_file` is where to write it.
 # Returns list(items, sections, found_sections, revised).
-.tdc_check_readme <- function(readme, files, folders, rules, pkg_info, revised_file) {
-  items <- list(.tdc_check_readme_exists(readme, rules))
+.tdc_check_readme <- function(readme, files, folders, rules, pkg_info, revised_file,
+                              struct_files = files, listing_incomplete = FALSE) {
+  items <- list(.tdc_check_readme_exists(readme, rules, listing_incomplete = listing_incomplete))
   none <- list(items = do.call(rbind, items), sections = NULL,
                found_sections = character(0), revised = NULL)
   if (is.null(readme)) return(none)
@@ -235,7 +247,7 @@
     found = c(sprintf("The README has %d of the template's %d sections; %d of its %d required lines are filled in, %d are missing and %d are left empty.",
                       sum(sections$found), nrow(sections), sum(lines$required & lines$status == "filled"),
                       sum(lines$required), n_missing, n_empty),
-              if (length(no_s5)) sprintf("No data-specific information (section 5) for: %s.", paste0("`", no_s5, "`", collapse = ", "))),
+              if (length(no_s5)) sprintf("No data-specific information (section 5) for: %s.", paste(.tdc_inline_code(no_s5), collapse = ", "))),
     todo = c(if (n_missing + n_empty > 0) sprintf("Fill in the %s lines (see the table).",
                                                     if (n_missing && n_empty) "missing and empty" else if (n_missing) "missing" else "empty"),
              if (length(no_s5)) "Add a section 5 (data-specific information) for each data folder."),
@@ -252,7 +264,7 @@
   items[[length(items) + 1]] <- .tdc_item(
     "readme_template_text", "1.2", "No template help text left in the README",
     if (length(ph)) .tdc_sev(rules, "readme-template-text") else "pass",
-    if (length(ph)) sprintf("The README still has template help text: %s.", .tdc_list(paste0("`", substr(ph, 1, 60), "`"), 5))
+    if (length(ph)) sprintf("The README still has template help text: %s.", .tdc_list(.tdc_inline_code(substr(ph, 1, 60)), 5))
     else "No template help text (<…>, [NAME], [YYYY-MM-DD], TODO, lorem ipsum) found.",
     if (length(ph)) "Replace it with the real information, or remove the line.")
 
@@ -270,12 +282,13 @@
     "readme_contacts", "1.2", "At least two contacts",
     if (length(contacts) >= min_c) "pass" else .tdc_sev(rules, "readme-contacts"),
     if (!length(at)) "The README has no Contacts line."
-    else if (length(contacts) >= min_c) sprintf("Contacts: %s.", paste(contacts, collapse = ", "))
+    else if (length(contacts) >= min_c) sprintf("Contacts: %s.", paste(.tdc_inline_code(contacts), collapse = ", "))
     else sprintf("The Contacts line gives %d e-mail address%s.", length(contacts), if (length(contacts) == 1) "" else "es"),
     if (length(contacts) < min_c) "Add at least two contacts for the data package, with their e-mail addresses, as the TU/e template asks.")
 
-  # file inventory: the README names the top folders and files
-  top <- c(folders[!grepl("/", folders)], files$path[!grepl("/", files$path)])
+  # file inventory: the README names the top folders and files (using the same
+  # collapsed structural view as `folders` so top-level archives are included)
+  top <- unique(c(folders[!grepl("/", folders)], struct_files$path[!grepl("/", struct_files$path)]))
   top <- top[!grepl("^(read[ _.-]?me|licen[cs]e|copying)(\\.[a-z]+)?$", top, ignore.case = TRUE)]
   low <- tolower(text)
   named <- vapply(top, function(x) {
@@ -283,12 +296,22 @@
       grepl(.tdc_norm_name(tools::file_path_sans_ext(x)), .tdc_norm_name(low), fixed = TRUE)
   }, logical(1))
   share <- if (length(top)) mean(named) else 1
+  fl_ok <- share >= rules$limits$min_file_list_coverage
+  fl_status <- if (!fl_ok) .tdc_sev(rules, "readme-file-list") else if (isTRUE(listing_incomplete)) "manual" else "pass"
+  fl_found <- sprintf("The README names %d of the %d %stop-level folders and files (%.0f%%)%s",
+                      sum(named), length(top), if (isTRUE(listing_incomplete)) "listed " else "", 100 * share,
+                      if (any(!named)) sprintf("; not named: %s.", .tdc_list(.tdc_inline_code(top[!named]), 8)) else ".")
+  if (fl_ok && isTRUE(listing_incomplete)) {
+    fl_found <- paste(fl_found, "The repository listing is incomplete, so other top-level items may exist.")
+  }
+  fl_todo <- if (!fl_ok) {
+    "Describe the folders and files that are not named in the README."
+  } else if (isTRUE(listing_incomplete)) {
+    "Check the full repository locally to verify every top-level file and folder is named in the README."
+  }
   items[[length(items) + 1]] <- .tdc_item(
     "readme_file_list", "1.2", "The README names the files and folders",
-    if (share >= rules$limits$min_file_list_coverage) "pass" else .tdc_sev(rules, "readme-file-list"),
-    sprintf("The README names %d of the %d top-level folders and files (%.0f%%)%s", sum(named), length(top), 100 * share,
-            if (any(!named)) sprintf("; not named: %s.", .tdc_list(paste0("`", top[!named], "`"), 8)) else "."),
-    if (share < rules$limits$min_file_list_coverage) "Describe the folders and files that are not named in the README.")
+    fl_status, fl_found, fl_todo)
 
   # ORCIDs: form and check digit (metacheck's check_orcid(), no lookup online)
   orcids <- unique(regmatches(text, gregexpr(.tdc_orcid_re, text, perl = TRUE))[[1]])
@@ -296,7 +319,7 @@
   items[[length(items) + 1]] <- .tdc_item(
     "readme_orcid", "1.2", "ORCIDs are valid",
     if (length(bad_orcid)) .tdc_sev(rules, "readme-orcid") else if (length(orcids)) "pass" else "na",
-    if (length(bad_orcid)) sprintf("Not a valid ORCID (wrong form or check digit): %s.", paste(bad_orcid, collapse = ", "))
+    if (length(bad_orcid)) sprintf("Not a valid ORCID (wrong form or check digit): %s.", paste(.tdc_inline_code(bad_orcid), collapse = ", "))
     else if (length(orcids)) sprintf("%d ORCID%s, all valid.", length(orcids), if (length(orcids) == 1) "" else "s")
     else "The README gives no ORCID.",
     if (length(bad_orcid)) sprintf("Correct %s.", if (length(bad_orcid) == 1) "this ORCID" else "these ORCIDs"))
@@ -311,7 +334,7 @@
   items[[length(items) + 1]] <- .tdc_item(
     "readme_credit", "1.2", "CRediT roles are official roles",
     if (length(unknown)) .tdc_sev(rules, "readme-credit") else if (length(given)) "pass" else "na",
-    if (length(unknown)) sprintf("Not a CRediT role: %s.", paste(unique(unknown), collapse = "; "))
+    if (length(unknown)) sprintf("Not a CRediT role: %s.", paste(.tdc_inline_code(unique(unknown)), collapse = "; "))
     else if (length(given)) "All roles are CRediT roles."
     else "The README names no CRediT roles.",
     if (length(unknown)) "Use the 14 roles of the CRediT taxonomy (https://credit.niso.org), such as Data curation or Formal analysis.")
