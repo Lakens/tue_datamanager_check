@@ -324,7 +324,7 @@
 
 # Archives: their files are checked instead (zip), and a package should hold
 # no archives at all (the zipped-package check).
-.tdc_archive_exts <- c("zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar")
+.tdc_archive_exts <- c("zip", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "7z", "rar")
 
 # One row per file with an extension (files inside zips too): its result and
 # what to do, from TU/e's table. Files without an extension and archives are
@@ -392,7 +392,7 @@
     }
     if (is.null(fmt$requires)) return(c(fmt$label, "pass", ""))
     met <- .tdc_requirement_met(fmt$requires, .tdc_local_copy(f, budget = budget))
-    if (is.na(met)) return(c(fmt$label, "manual", "Not checked inside: the file was not downloaded. Check it locally."))
+    if (is.na(met)) return(c(fmt$label, "manual", "Not checked inside: the file was not downloaded, or is too large to be unpacked here. Check it locally."))
     if (met) return(c(fmt$label, "pass", ""))
     c(fmt$unmet_label, .tdc_sev(rules, "format-requirement-unmet"), sprintf("Save it as %s.", fmt$alternative))
   })
@@ -460,7 +460,7 @@
                      format(nrow(fnd), big.mark = ","), in_zip, n_ext),
              if (nrow(f_warn)) sprintf("- %s in a format to improve: %s.", format(nrow(f_warn), big.mark = ","), by_ext_sub(f_warn)),
              if (nrow(f_unlisted)) sprintf("- %s in a format not on TU/e's list, to decide by hand: %s.", format(nrow(f_unlisted), big.mark = ","), by_ext_sub(f_unlisted)),
-             if (nrow(f_uninspected)) sprintf("- %s could not be inspected inside (not downloaded), to decide by hand: %s.", format(nrow(f_uninspected), big.mark = ","), by_ext_sub(f_uninspected)),
+             if (nrow(f_uninspected)) sprintf("- %s could not be inspected inside (not downloaded, or too large to be unpacked here), to decide by hand: %s.", format(nrow(f_uninspected), big.mark = ","), by_ext_sub(f_uninspected)),
              if (!nrow(f_warn) && !nrow(f_unlisted) && !nrow(f_uninspected) && !incomplete_cov) "All are in preferred or open formats.",
              if (!nrow(f_warn) && !nrow(f_unlisted) && !nrow(f_uninspected) && incomplete_cov) "All listed files are in preferred or open formats, but not all package files could be checked.",
              cov_notes)
@@ -816,7 +816,8 @@
   # any other path, on Linux (/tmp/x/a.csv) or Windows (C:\Users\x\a.csv)
   reason <- gsub("'?(?:[A-Za-z]:)?[\\\\/][^ ']*[\\\\/]([^\\\\/ ']+)'?", "\\1", reason, perl = TRUE)
   reason <- trimws(reason)
-  if (!nzchar(reason)) "The reader gave no reason." else .tdc_escape_md_text(reason)
+  # shown in a table whose cells are escaped (report.R), so not escaped here
+  if (!nzchar(reason)) "The reader gave no reason." else reason
 }
 
 # The data files data_check could not open: `unreadable` holds data_check's

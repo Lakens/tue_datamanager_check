@@ -130,8 +130,12 @@
                      "It is the first file others open to understand the package."))
   }
   if (readme$ok) {
+    other <- readme$content_path %||% readme$path
     return(.tdc_item("readme_exists", "1.2", title, "pass",
-                     sprintf("%s is at the top of the package.", .tdc_inline_code(readme$path))))
+                     paste0(sprintf("%s is at the top of the package.", .tdc_inline_code(readme$path)),
+                            if (!identical(other, readme$path))
+                              sprintf(" It holds no text that could be read, so the checks of the README's content read %s.",
+                                      .tdc_inline_code(other)))))
   }
   if (isTRUE(listing_incomplete)) {
     found_msg <- if ((readme$n_found %||% 1L) > 1L) {

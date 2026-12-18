@@ -94,6 +94,21 @@ test_that("documentation and administrative materials like RawDataDictionary.pdf
   expect_false("RawDataDictionary.pdf" %in% comp$paths$raw_data)
 })
 
+test_that("documents in a data folder are data (interview transcripts in raw_data/)", {
+  f <- make_files_df(c("README.md", "raw_data/interview_01.docx", "raw_data/interview_02.pdf",
+                       "processed_data/coded_interviews.pdf", "RawDataNotes.pdf"),
+                     data_type = "documentation",
+                     doc_role = c("readme", NA_character_, NA_character_, NA_character_, NA_character_))
+  comp <- tdc$.tdc_check_components(f, readme_sections = character(0), rules = rules)
+  expect_setequal(comp$paths$raw_data, c("raw_data/interview_01.docx", "raw_data/interview_02.pdf"))
+  expect_equal(comp$paths$processed_data, "processed_data/coded_interviews.pdf")
+  # a document's own name does not make it data
+  expect_false("RawDataNotes.pdf" %in% comp$paths$raw_data)
+  tbl <- comp$table
+  expect_equal(tbl$found[tbl$component == "raw_data"], "found")
+  expect_false(any(grepl("holds no data at all", tbl$note)))
+})
+
 test_that(".tdc_check_components matches compound archive segments (Zenodo 13136174 pattern)", {
   f <- make_files_df(
     c("SpecimIQ-Absolute-Radiance-Calibration-1.0.0-rawData.zip/20230804/capture/a.raw",
@@ -115,6 +130,15 @@ test_that(".tdc_check_layout recognises CamelCase component folders", {
                      data_type = c("data", "data", "data", "code"))
   out <- tdc$.tdc_check_layout(f, c("rawData", "processedData", "UnProcessedData", "code"), rules)
   expect_equal(out$status, "pass")
+})
+
+test_that(".tdc_check_layout takes non_PreProcessed for a component folder, as the components do", {
+  f <- make_files_df(c("non_PreProcessed/a.csv", "processed_data/b.csv", "code/run.R"),
+                     data_type = c("data", "data", "code"))
+  out <- tdc$.tdc_check_layout(f, c("non_PreProcessed", "processed_data", "code"), rules)
+  expect_equal(out$status, "pass")
+  comp <- tdc$.tdc_check_components(f, readme_sections = character(0), rules = rules)
+  expect_equal(comp$paths$raw_data, "non_PreProcessed/a.csv")
 })
 
 test_that("subfolder and nested-zip READMEs are found in components and checked in section 1.2", {

@@ -27,7 +27,8 @@ test_that(".tdc_revise_readme produces a deterministic zero-hallucination templa
 
   expect_equal(rev$method, "template")
   expect_length(rev$added, 0)
-  expect_equal(rev$file, out_file)
+  # the same file, whichever way its folder is written (on Windows "\\" or "/")
+  expect_equal(normalizePath(rev$file, winslash = "/"), normalizePath(out_file, winslash = "/"))
   expect_true(file.exists(out_file))
 
   # Split template draft from preserved original section

@@ -92,7 +92,7 @@
   # rule matches the file's own name.
   data_comps <- Filter(function(c) c$group == "Data", rules$components)
   data_of <- vapply(seq_len(nrow(files)), function(i) {
-    if (is_code[[i]] || is_readme[[i]] || is_doc[[i]] || is_admin_doc[[i]]) return(NA_character_)
+    if (is_code[[i]] || is_readme[[i]] || is_admin_doc[[i]]) return(NA_character_)
     s <- segs_raw[[i]]
     for (seg in s[-length(s)]) {
       vars <- seg_variants(seg)
@@ -107,6 +107,11 @@
         }
       }
     }
+    # A document (PDF, Word, text) is data when it is in a data folder or
+    # archive, as interview transcripts in "raw_data/" are: counted above. Its
+    # own name does not make it data ("RawDataDictionary.pdf" at the top
+    # describes the raw data and is not raw data).
+    if (is_doc[[i]]) return(NA_character_)
     for (c in data_comps) {
       if (!is.null(c$match$names) && any(.tdc_match_any(base_tok[[i]], c$match$names))) return(c$id)
     }
@@ -290,7 +295,7 @@
 # The names that make a top folder a component folder (layout C): each may be
 # plural, or have "data", "files" or "code" added ("raw_data", "code_files").
 .tdc_component_folder_words <- c(
-  "data", "dataset", "raw", "un ?processed", "non ?processed", "processed", "analy[sz]ed", "original", "cleaned", "derived", "final",
+  "data", "dataset", "raw", "un ?processed", "non ?processed", "non ?pre ?processed", "un ?pre ?processed", "processed", "analy[sz]ed", "original", "cleaned", "derived", "final",
   "code", "script", "software", "src", "model", "notebook", "analysis", "analyses",
   "doc", "documentation", "document", "method", "protocol", "material", "manuscript", "paper", "supplementary",
   "admin", "administrative", "ethics", "consent", "agreement",

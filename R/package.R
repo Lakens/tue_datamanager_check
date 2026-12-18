@@ -29,6 +29,39 @@
   gsub("/\\.(?=/|$)", "", s, perl = TRUE)
 }
 
+# File names in a zip that are not UTF-8. A zip made on Windows stores names
+# with accented letters in the old DOS encoding (the zip format's default,
+# IBM code page 437) unless it marks them as UTF-8. On Linux and macOS such a
+# name is unpacked byte for byte and is then not valid text: text functions
+# stop on it ("input string 1 is invalid"). They are read as code page 437,
+# as the zip format says, so the check runs; a letter stored in another old
+# encoding shows as another letter, and nothing else changes.
+.tdc_zip_names_utf8 <- function(x) {
+  bad <- !validUTF8(x)
+  if (any(bad)) x[bad] <- iconv(x[bad], from = "CP437", to = "UTF-8")
+  x
+}
+
+# Gives the unpacked files and folders whose names are not valid UTF-8 the
+# names .tdc_zip_names_utf8() reads, the deepest first, so that a folder is
+# renamed after what is in it.
+.tdc_rename_to_utf8 <- function(exdir) {
+  all <- list.files(exdir, recursive = TRUE, all.files = TRUE, include.dirs = TRUE, no.. = TRUE)
+  if (!length(all) || all(validUTF8(all))) return(invisible(NULL))
+  parts <- strsplit(all, "/", fixed = TRUE, useBytes = TRUE)
+  for (i in order(lengths(parts), decreasing = TRUE)) {
+    name <- parts[[i]][[length(parts[[i]])]]
+    if (validUTF8(name)) next
+    to_name <- .tdc_zip_names_utf8(name)
+    parent <- do.call(file.path, as.list(c(exdir, parts[[i]][-length(parts[[i]])])))
+    to <- file.path(parent, to_name)
+    if (is.na(to_name) || file.exists(to) || !file.rename(file.path(parent, name), to)) {
+      stop("The zip file holds file names that could not be read and cannot be unpacked.", call. = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+
 # Unpack a local zip safely, refusing paths that escape `exdir` ("../",
 # absolute paths, or Windows drive letters), duplicate normalised destinations,
 # and failing loudly on listing/extraction warnings, errors, missing members,
@@ -54,7 +87,7 @@
   expected_rel <- character(0)
   expected_len <- numeric(0)
   if (nrow(lst) > 0) {
-    raw_names <- as.character(lst$Name)
+    raw_names <- .tdc_zip_names_utf8(as.character(lst$Name))
     if (any(is.na(raw_names) | !nzchar(raw_names))) {
       stop("The zip file contains unsafe paths and cannot be unpacked.", call. = FALSE)
     }
@@ -65,7 +98,10 @@
     is_dir <- grepl("/$", norm_names) | !nzchar(norm_names)
     file_idx <- which(!is_dir)
     expected_rel <- norm_names[file_idx]
-    if (length(expected_rel) && (anyDuplicated(expected_rel) || anyDuplicated(tolower(expected_rel)))) {
+    # "README.md" next to "readme.md" is two files on Linux, and one that
+    # overwrites the other on Windows and macOS: refused only there.
+    one_case <- .Platform$OS.type == "windows" || identical(unname(Sys.info()[["sysname"]]), "Darwin")
+    if (length(expected_rel) && (anyDuplicated(expected_rel) || (one_case && anyDuplicated(tolower(expected_rel))))) {
       stop("The zip file contains duplicate member paths and cannot be unpacked.", call. = FALSE)
     }
     expected_len <- if ("Length" %in% names(lst)) suppressWarnings(as.numeric(lst$Length[file_idx])) else rep(NA_real_, length(file_idx))
@@ -87,6 +123,7 @@
   if (length(warns)) {
     stop("The zip file could not be unpacked completely: ", paste(unique(warns), collapse = "; "), call. = FALSE)
   }
+  .tdc_rename_to_utf8(exdir)
   if (length(expected_rel) > 0L) {
     targets <- file.path(exdir, expected_rel)
     links <- Sys.readlink(targets)
