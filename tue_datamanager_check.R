@@ -105,16 +105,23 @@ tue_datamanager_check <- function(paper, local_path = NULL,
   }, error = function(e) {
     stop("The package's files could not be listed (metacheck's repo_check): ", conditionMessage(e), call. = FALSE)
   })
+  listed_files <- .tdc_files(rc$table)
+  extract_budget <- .tdc_extract_budget(1e8)
+  on.exit(.tdc_cleanup_budget(extract_budget), add = TRUE)
+  local_gate <- if (isTRUE(pkg$remote)) list(rc = rc, gated = character(0)) else .tdc_gate_local_archives(rc, listed_files)
   # data_check warns "Could not read <file>: <reason>" for each data file it
   # cannot open; those warnings are kept for "Data files can be opened"
   unreadable <- character(0)
-  dc <- run_quietly(withCallingHandlers(module_run(rc, "data_check"), warning = function(w) {
-    msg <- conditionMessage(w)
-    if (startsWith(msg, "Could not read ")) {
-      unreadable <<- c(unreadable, sub("^Could not read ", "", msg))
-      invokeRestart("muffleWarning")
+  dc <- run_quietly(withCallingHandlers(
+    module_run(local_gate$rc, "data_check"),
+    warning = function(w) {
+      msg <- conditionMessage(w)
+      if (startsWith(msg, "Could not read ")) {
+        unreadable <<- c(unreadable, sub("^Could not read ", "", msg))
+        invokeRestart("muffleWarning")
+      }
     }
-  }))
+  ))
   dc_error <- if (failed(dc)) dc
   if (failed(dc)) dc <- NULL
 
@@ -124,7 +131,6 @@ tue_datamanager_check <- function(paper, local_path = NULL,
   # .tdc_zip_members() inspects all their entries), then attach local
   # downloaded paths from data_check and targeted small-file fetches so
   # classification never drifts between upload and URL modes.
-  listed_files <- .tdc_files(rc$table)
   files <- listed_files
   if (!is.null(dc)) {
     if (isTRUE(pkg$remote)) files <- .tdc_merge_expanded_archives(files, dc$structure, remote = TRUE)
@@ -155,7 +161,7 @@ tue_datamanager_check <- function(paper, local_path = NULL,
   folders <- .tdc_folders(pkg$path, struct_files)
   members <- tryCatch(.tdc_zip_members(listed_files, extra_zips = attr(files, "downloaded_archives")),
                       error = function(e) .tdc_zip_members(listed_files[0, , drop = FALSE]))
-  opaque_archives <- .tdc_opaque_archives(listed_files, files, members)
+  opaque_archives <- .tdc_opaque_archives(listed_files, files, members, gated_archives = local_gate$gated)
   content_files <- .tdc_content_files(files, members, if (!is.null(dc)) dc$structure else NULL)
   # only an archive extension is removed: file_path_sans_ext() took the end of
   # a folder name with dots for one ("doi.org_10.5061_dryad.fk7bh24")
@@ -168,7 +174,7 @@ tue_datamanager_check <- function(paper, local_path = NULL,
   pkg_info <- tryCatch(.tdc_package_info(struct_files, folders), error = function(e) "")
 
   # -- 1.2 the README (first: its sections count for the components) -------
-  readme <- .tdc_find_readme(files)
+  readme <- .tdc_find_readme(files, members = members, budget = extract_budget)
   rd <- tryCatch(
     .tdc_check_readme(readme, files, folders, rules, pkg_info = pkg_info,
                       revised_file = file.path(readme_revised_dir, paste0(pkg_name, "_README_revised.txt")),
@@ -186,7 +192,8 @@ tue_datamanager_check <- function(paper, local_path = NULL,
                               status = character(0), note = character(0))
   comp <- safe(.tdc_check_components(content_files, readme_sections = rd$found_sections, rules,
                                      listing_incomplete = listing_incomplete,
-                                     opaque_archives = opaque_archives),
+                                     opaque_archives = opaque_archives,
+                                     members = members),
                "components", "1.1", "Package components",
                fallback = list(table = no_components, paths = list()))
   items <- rbind(
@@ -249,7 +256,8 @@ tue_datamanager_check <- function(paper, local_path = NULL,
 
   fmt <- safe(.tdc_check_formats(files, members, rules,
                                  listing_incomplete = listing_incomplete,
-                                 opaque_archives = opaque_archives),
+                                 opaque_archives = opaque_archives,
+                                 budget = extract_budget),
               "formats", "2", "File formats", no_findings)
   readable <- safe(.tdc_check_data_readable(unique(unreadable), dc_error, rules, content_files, dc$table, dc$findings, acq = acq),
                    "data_readable", "2", "Data files can be opened", no_findings)

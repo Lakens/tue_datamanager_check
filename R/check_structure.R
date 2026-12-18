@@ -36,7 +36,7 @@
 # counts as the codebook. Returns list(item, table, paths), where `paths`
 # holds every file of each component (by component id), for section 1.3.
 .tdc_check_components <- function(files, readme_sections, rules, listing_incomplete = FALSE,
-                                  opaque_archives = character(0)) {
+                                  opaque_archives = character(0), members = NULL) {
   opaque_archives <- unique(as.character(opaque_archives))
   opaque_archives <- opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)]
   cov_incomplete <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
@@ -133,15 +133,35 @@
     }
     # data is never code or the README, and each data file is in one component
     if (comp$group == "Data") hit <- data_of %in% comp$id
-    # the README counts only at the top of the package (see section 1.2)
-    if (comp$id == "readme") hit <- hit & is_readme & !grepl("/", files$path)
+    # READMEs in subfolders or inside nested zips still count as found in the
+    # components table (with a note pointing to section 1.2 for the top-level
+    # check) so section 1.1 never contradicts section 1.2.
+    readme_not_top <- FALSE
+    if (comp$id == "readme") {
+      hit <- hit & is_readme
+      top_hit <- hit & !grepl("/", files$path)
+      if (any(top_hit)) {
+        hit <- top_hit
+      } else if (any(hit)) {
+        readme_not_top <- TRUE
+      }
+    }
     in_readme <- !is.null(m$readme_sections) &&
       any(unlist(m$readme_sections) %in% readme_sections)
     matched <- files$path[hit]
+    if (comp$id == "readme" && !length(matched) && !is.null(members) &&
+        is.data.frame(members) && nrow(members) && "doc_role" %in% names(members)) {
+      zip_rd <- members$path[members$doc_role %in% "readme"]
+      if (length(zip_rd)) {
+        matched <- zip_rd
+        readme_not_top <- TRUE
+      }
+    }
 
     wrong_format <- character(0)
     if (length(comp$formats) && length(matched)) {
-      wrong_format <- matched[!files$ext[hit] %in% tolower(unlist(comp$formats))]
+      matched_ext <- if (any(hit)) files$ext[hit] else tolower(tools::file_ext(matched))
+      wrong_format <- matched[!matched_ext %in% tolower(unlist(comp$formats))]
     }
     found <- length(matched) > 0 || in_readme
     status <- if (comp$required == "not_expected" && !found) {
@@ -166,6 +186,8 @@
       else comp$description
     } else if (!found || length(matched) == 0) {
       if (in_readme) "Described in the README." else ""
+    } else if (readme_not_top) {
+      "Not at the top of the package; see section 1.2."
     } else if (comp$id == "consent" && all(files$data_type[hit] %in% "materials")) {
       "In study materials; check in section 1.3 whether signed consent forms are included."
     } else ""

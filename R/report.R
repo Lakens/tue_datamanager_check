@@ -37,6 +37,16 @@
       }))))
 }
 
+# A Markdown backtick fence strictly longer than any run of backticks in
+# `text` (at least 3), so code blocks inside a README cannot break out of
+# the surrounding fence and inject Markdown or HTML into the rendered report.
+.tdc_code_fence <- function(text) {
+  txt <- paste(as.character(text %||% ""), collapse = "\n")
+  m <- regmatches(txt, gregexpr("`+", txt, perl = TRUE))[[1]]
+  n <- if (length(m)) max(nchar(m)) else 0L
+  strrep("`", max(3L, n + 1L))
+}
+
 # Section 1.2: the README checks, the template per section, the revised README.
 .tdc_report_readme <- function(items, rd) {
   s12 <- items[items$section == "1.2", , drop = FALSE]
@@ -48,11 +58,12 @@
   }
   rev <- rd$revised
   revised <- if (!is.null(rev$text)) {
+    fence <- .tdc_code_fence(rev$text)
     c("**Revised README** (written by AI from the researcher's README and the package's files; check it before use):",
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
                                      paste(.tdc_inline_code(rev$added), collapse = ", ")),
       if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
-      paste(c("::: {style=\"max-height: 40em; overflow: auto;\"}", "```", rev$text, "```", ":::"), collapse = "\n"))
+      paste(c("::: {style=\"max-height: 40em; overflow: auto;\"}", fence, rev$text, fence, ":::"), collapse = "\n"))
   } else if (!is.null(rev$note)) {
     paste("**Revised README:**", rev$note)
   }
@@ -119,11 +130,12 @@
   }
   rev <- rd$revised
   revised <- if (!is.null(rev$text)) {
+    fence <- .tdc_code_fence(rev$text)
     c("Written by AI from the researcher's README and the package's files; check it before use.",
       if (length(rev$added)) sprintf("Added by the AI, not in the README or the package (check these): %s.",
                                      paste(.tdc_inline_code(rev$added), collapse = ", ")),
       if (!is.null(rev$file)) sprintf("Saved as %s.", .tdc_inline_code(basename(rev$file))),
-      paste(c("```", rev$text, "```"), collapse = "\n"))
+      paste(c(fence, rev$text, fence), collapse = "\n"))
   } else if (!is.null(rev$note)) rev$note
   fold("readme_template",
        c(if (!is.null(sec_tbl)) metacheck::scroll_table(sec_tbl, maxrows = nrow(sec_tbl), escape = TRUE),

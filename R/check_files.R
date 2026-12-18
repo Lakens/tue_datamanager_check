@@ -7,9 +7,9 @@
 # -- files inside zips --------------------------------------------------------
 
 # The files inside the package's local zips, as rows like `files`: path
-# "<zip path>/<member>", name, ext, location NA, plus `zip` (the zip's local
-# path) and `member` (the name inside it). Folders and junk files inside are
-# left out.
+# "<zip path>/<member>", name, ext, data_type, doc_role, size, location NA,
+# plus `zip` (the zip's local path) and `member` (the name inside it). Folders,
+# junk files, and unsafe traversal paths inside are left out.
 .tdc_zip_members <- function(files, extra_zips = NULL) {
   none <- data.frame(path = character(0), name = character(0), ext = character(0),
                      data_type = character(0), doc_role = character(0), size = numeric(0),
@@ -29,11 +29,17 @@
     zips <- zips[!duplicated(zkey), , drop = FALSE]
   }
   if (!nrow(zips)) return(none)
-  listed_zips <- character(0)
-  unreadable_zips <- character(0)
   mc_ns <- asNamespace("metacheck")
+  is_rd_fn <- if (exists(".is_readme_name", envir = mc_ns, inherits = FALSE)) {
+    get(".is_readme_name", envir = mc_ns, inherits = FALSE)
+  } else {
+    function(x) grepl("read[ _-]?me", x, ignore.case = TRUE) |
+      grepl("(^|[^A-Za-z])read\\.me([^A-Za-z]|$)", x, ignore.case = TRUE, perl = TRUE)
+  }
   has_cls <- exists("data_classify_files", envir = mc_ns, inherits = FALSE)
   has_role <- exists(".data_doc_role", envir = mc_ns, inherits = FALSE)
+  listed_zips <- character(0)
+  unreadable_zips <- character(0)
   rows <- lapply(seq_len(nrow(zips)), function(i) {
     warns <- character(0)
     lst <- tryCatch(
@@ -53,8 +59,8 @@
     listed_zips <<- c(listed_zips, zips$path[[i]])
     if (!nrow(lst)) return(NULL)
     keep <- !grepl("/$", lst$Name) &
-      !metacheck:::.is_useless_file(lst$Name) &
-      !grepl("(^|/)__MACOSX/", lst$Name)
+      !metacheck:::.is_useless_file(lst$Name) & !grepl("(^|/)__MACOSX/", lst$Name) &
+      !grepl("(^|[/\\\\])\\.\\.([/\\\\]|$)", lst$Name) & !grepl("^([/\\\\]|[A-Za-z]:)", lst$Name)
     if (!any(keep)) return(NULL)
     m <- lst$Name[keep]
     sz <- if ("Length" %in% names(lst)) suppressWarnings(as.numeric(lst$Length[keep])) else rep(NA_real_, length(m))
@@ -68,6 +74,9 @@
       tryCatch(get(".data_doc_role", envir = mc_ns, inherits = FALSE)(nm, dt),
                error = function(e) rep(NA_character_, length(nm)))
     } else rep(NA_character_, length(nm))
+    is_rd <- (dr %in% "readme" | is_rd_fn(nm) | grepl("^lees[ _.-]?mij(?:\\.|$)", nm, ignore.case = TRUE, perl = TRUE))
+    dr[is_rd & !(sz %in% 0)] <- "readme"
+    dr[is_rd & (sz %in% 0)] <- NA_character_
     data.frame(path = p, name = nm,
                ext = tolower(tools::file_ext(m)), data_type = as.character(dt),
                doc_role = as.character(dr), size = sz,
@@ -84,9 +93,10 @@
 }
 
 # Archive containers whose contents could not be listed completely (unexpanded
-# non-zip or remote archives, unreadable local zips, or remote archives expanded
-# only through data_check's filtered extractor without a full zip listing).
-.tdc_opaque_archives <- function(listed_files, files, members) {
+# non-zip or remote archives, unreadable local zips, local archives gated from
+# upstream extraction due to budget/nesting/unbounded format, or remote archives
+# expanded only through data_check's filtered extractor without a full zip listing).
+.tdc_opaque_archives <- function(listed_files, files, members, gated_archives = character(0)) {
   listed_zips <- attr(members, "listed_zips") %||% character(0)
   unreadable_zips <- attr(members, "unreadable_zips") %||% character(0)
   partial_exp <- attr(files, "partially_expanded_archives") %||% character(0)
@@ -96,19 +106,175 @@
   } else character(0)
   out <- unique(c(setdiff(still_opaque, listed_zips),
                   unreadable_zips,
+                  as.character(gated_archives),
                   setdiff(partial_exp, listed_zips)))
   out[!is.na(out) & nzchar(out)]
 }
 
+# Shared cumulative extraction budget for local zip member reads, tracking all
+# temporary extraction directories for deterministic cleanup on exit.
+.tdc_extract_budget <- function(max_bytes = 1e8) {
+  e <- new.env(parent = emptyenv())
+  e$remaining <- as.numeric(max_bytes)
+  e$dirs <- character(0)
+  e
+}
+
+.tdc_cleanup_budget <- function(budget) {
+  if (is.environment(budget) && length(budget$dirs)) {
+    for (d in unique(budget$dirs)) {
+      if (!is.na(d) && nzchar(d) && dir.exists(d)) unlink(d, recursive = TRUE)
+    }
+    budget$dirs <- character(0)
+  }
+  invisible(NULL)
+}
+
+# Pre-flight gating of local archives before calling metacheck's data_check()
+# (whose local archive expansion runs with max_total = Inf across up to 3
+# nested levels and expands .tar/.gz/.bz2/.xz even when peek_zips = FALSE).
+# Returns list(rc, gated):
+#   - Single-level local .zip archives whose listing succeeds cleanly, contain
+#     no nested archive entries, have finite non-negative member lengths, and
+#     fit within the shared `max_total_bytes` aggregate cap are allowed through.
+#   - Any local .zip failing those checks (corrupt, unresolved sizes, nested
+#     archive-in-archive, or exceeding aggregate budget) and any non-zip local
+#     archive (.tar, .tar.gz, .tgz, .gz, .bz2, .xz, .7z, .rar) whose unpacked
+#     size cannot be verified before decompression has its file_location/file_url
+#     cleared in `rc$table` so data_check never extracts it, and is reported in
+#     `gated` so downstream coverage accounting marks its contents unknown.
+.tdc_gate_local_archives <- function(rc, files, max_total_bytes = 5e8) {
+  if (!is.data.frame(files) || !nrow(files)) return(list(rc = rc, gated = character(0)))
+  arch_idx <- which(files$ext %in% .tdc_archive_exts & .tdc_has_local(files$location))
+  if (!length(arch_idx)) return(list(rc = rc, gated = character(0)))
+  total <- 0
+  gated_idx <- integer(0)
+  for (i in arch_idx) {
+    if (!identical(files$ext[[i]], "zip")) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    warns <- character(0)
+    lst <- tryCatch(
+      withCallingHandlers(
+        utils::unzip(files$location[[i]], list = TRUE),
+        warning = function(w) {
+          warns <<- c(warns, conditionMessage(w))
+          invokeRestart("muffleWarning")
+        }
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(lst) || !is.data.frame(lst) || length(warns)) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    if (!nrow(lst)) next
+    non_dir <- !grepl("/$", lst$Name)
+    if (!any(non_dir)) next
+    inner_exts <- tolower(tools::file_ext(lst$Name[non_dir]))
+    if (any(inner_exts %in% .tdc_archive_exts)) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    if (!"Length" %in% names(lst)) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    lens <- suppressWarnings(as.numeric(lst$Length[non_dir]))
+    if (any(is.na(lens) | !is.finite(lens) | lens < 0)) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    arch_sum <- sum(lens)
+    if (total + arch_sum > max_total_bytes) {
+      gated_idx <- c(gated_idx, i)
+      next
+    }
+    total <- total + arch_sum
+  }
+  gated_paths <- unique(as.character(files$path[gated_idx]))
+  rc_out <- rc
+  if (length(gated_idx) && is.list(rc_out) && is.data.frame(rc_out$table) && nrow(rc_out$table)) {
+    tbl <- rc_out$table
+    h <- .tdc_match_file_rows(files[gated_idx, , drop = FALSE], tbl)
+    hit <- unique(h[!is.na(h)])
+    if (length(hit)) {
+      if ("file_location" %in% names(tbl)) tbl$file_location[hit] <- NA_character_
+      if ("file_url" %in% names(tbl)) tbl$file_url[hit] <- NA_character_
+    }
+    rc_out$table <- tbl
+  }
+  list(rc = rc_out, gated = gated_paths[!is.na(gated_paths) & nzchar(gated_paths)])
+}
+
+# TRUE when all local archives in `files` pass the single-level aggregate budget
+# check without gating (no nested archive-in-archive, no unbounded non-zip
+# archives, and total uncompressed zip bytes <= `max_total_bytes`).
+.tdc_local_archives_within_budget <- function(files, max_total_bytes = 5e8) {
+  length(.tdc_gate_local_archives(NULL, files, max_total_bytes = max_total_bytes)$gated) == 0L
+}
+
 # A local copy of a file to look inside: its own location, or a zip member
-# unpacked into a temporary folder. NULL when there is none.
-.tdc_local_copy <- function(f) {
-  if (!is.na(f$location) && file.exists(f$location)) return(f$location)
-  if (is.null(f$zip) || is.na(f$zip)) return(NULL)
-  dest <- file.path(tempdir(), "tdc_zip_members")
-  out <- tryCatch(utils::unzip(f$zip, files = f$member, exdir = dest, junkpaths = FALSE),
-                  error = function(e) character(0), warning = function(w) character(0))
-  if (length(out) && file.exists(out[[1]])) out[[1]] else NULL
+# unpacked into a unique temporary folder (refusing escaping paths, unresolved
+# NA member sizes, members larger than `max_bytes`, or exceeding the shared
+# cumulative `budget`). NULL when unavailable or over the cap.
+.tdc_local_copy <- function(f, max_bytes = 5e7, budget = NULL) {
+  if (!is.na(f$location) && nzchar(f$location) && file.exists(f$location)) return(f$location)
+  if (is.null(f$zip) || is.na(f$zip) || !file.exists(f$zip)) return(NULL)
+  if (grepl("(^|[/\\\\])\\.\\.([/\\\\]|$)", f$member) || grepl("^([/\\\\]|[A-Za-z]:)", f$member)) return(NULL)
+  sz <- if ("size" %in% names(f)) suppressWarnings(as.numeric(f$size[[1]])) else NA_real_
+  if (is.na(sz)) {
+    warns <- character(0)
+    lst <- tryCatch(
+      withCallingHandlers(
+        utils::unzip(f$zip, list = TRUE),
+        warning = function(w) {
+          warns <<- c(warns, conditionMessage(w))
+          invokeRestart("muffleWarning")
+        }
+      ),
+      error = function(e) NULL
+    )
+    if (length(warns) || !is.data.frame(lst) || !"Length" %in% names(lst)) return(NULL)
+    hit <- match(f$member, lst$Name)
+    if (!is.na(hit)) sz <- suppressWarnings(as.numeric(lst$Length[[hit]]))
+  }
+  if (is.na(sz) || !is.finite(sz) || sz < 0 || sz > max_bytes) return(NULL)
+  if (is.environment(budget) && sz > budget$remaining) return(NULL)
+  dest <- tempfile("tdc_zipm_")
+  if (!dir.create(dest, recursive = TRUE, showWarnings = FALSE)) return(NULL)
+  warns <- character(0)
+  out <- tryCatch(
+    withCallingHandlers(
+      utils::unzip(f$zip, files = f$member, exdir = dest, junkpaths = FALSE),
+      warning = function(w) {
+        warns <<- c(warns, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) character(0)
+  )
+  if (length(warns) || !length(out) || !file.exists(out[[1]]) || dir.exists(out[[1]])) {
+    unlink(dest, recursive = TRUE)
+    return(NULL)
+  }
+  lnk <- Sys.readlink(out[[1]])
+  if (!is.na(lnk) && nzchar(lnk)) {
+    unlink(dest, recursive = TRUE)
+    return(NULL)
+  }
+  actual_sz <- suppressWarnings(as.numeric(file.info(out[[1]])$size))
+  if (is.na(actual_sz) || !is.finite(actual_sz) || actual_sz > max_bytes ||
+      (is.environment(budget) && actual_sz > budget$remaining)) {
+    unlink(dest, recursive = TRUE)
+    return(NULL)
+  }
+  if (is.environment(budget)) {
+    budget$remaining <- budget$remaining - max(sz, actual_sz)
+    budget$dirs <- c(budget$dirs, dest)
+  }
+  out[[1]]
 }
 
 # -- what is inside a file ----------------------------------------------------
@@ -163,16 +329,24 @@
 # One row per file with an extension (files inside zips too): its result and
 # what to do, from TU/e's table. Files without an extension and archives are
 # skipped.
-.tdc_format_findings <- function(files, members, rules) {
+.tdc_format_findings <- function(files, members, rules, budget = NULL) {
+  own_budget <- is.null(budget)
+  if (own_budget) {
+    budget <- .tdc_extract_budget(1e8)
+    on.exit(.tdc_cleanup_budget(budget), add = TRUE)
+  }
   cols <- c("path", "name", "ext", "data_type", "location")
-  all <- files[nzchar(files$ext) & !files$ext %in% .tdc_archive_exts, cols, drop = FALSE]
-  all$repo_url <- if ("repo_url" %in% names(files)) as.character(files$repo_url[nzchar(files$ext) & !files$ext %in% .tdc_archive_exts]) else rep(NA_character_, nrow(all))
+  keep_a <- nzchar(files$ext) & !files$ext %in% .tdc_archive_exts
+  all <- files[keep_a, cols, drop = FALSE]
+  all$repo_url <- if ("repo_url" %in% names(files)) as.character(files$repo_url[keep_a]) else rep(NA_character_, nrow(all))
+  all$size <- if ("size" %in% names(files)) files$size[keep_a] else rep(NA_real_, nrow(all))
   all$zip <- rep(NA_character_, nrow(all))
   all$member <- rep(NA_character_, nrow(all))
   if (nrow(members)) {
     keep_m <- nzchar(members$ext) & !members$ext %in% .tdc_archive_exts
     m_sub <- members[keep_m, c(cols, "zip", "member"), drop = FALSE]
     m_sub$repo_url <- if ("repo_url" %in% names(members)) as.character(members$repo_url[keep_m]) else rep(NA_character_, nrow(m_sub))
+    m_sub$size <- if ("size" %in% names(members)) members$size[keep_m] else rep(NA_real_, nrow(m_sub))
     if (nrow(m_sub)) {
       # Attach zip/member onto already-present expanded rows missing a local copy,
       # matching on (repo_url, path) when repo_url is known on both sides so
@@ -187,6 +361,10 @@
           if (any(need_zip)) {
             all$zip[idx_a[need_zip]] <- m_sub$zip[idx_m[need_zip]]
             all$member[idx_a[need_zip]] <- m_sub$member[idx_m[need_zip]]
+            if ("size" %in% names(all)) {
+              na_s <- is.na(all$size[idx_a[need_zip]])
+              all$size[idx_a[need_zip]][na_s] <- m_sub$size[idx_m[need_zip]][na_s]
+            }
           }
         }
         m_sub <- m_sub[!has_dup, , drop = FALSE]
@@ -213,7 +391,7 @@
                sprintf("Convert to %s.", fmt$alternative)))
     }
     if (is.null(fmt$requires)) return(c(fmt$label, "pass", ""))
-    met <- .tdc_requirement_met(fmt$requires, .tdc_local_copy(f))
+    met <- .tdc_requirement_met(fmt$requires, .tdc_local_copy(f, budget = budget))
     if (is.na(met)) return(c(fmt$label, "manual", "Not checked inside: the file was not downloaded. Check it locally."))
     if (met) return(c(fmt$label, "pass", ""))
     c(fmt$unmet_label, .tdc_sev(rules, "format-requirement-unmet"), sprintf("Save it as %s.", fmt$alternative))
@@ -224,8 +402,9 @@
 
 # The checklist row and the report table (one row per extension and result:
 # Extension | Files | Result | What to do, with the first 3 file names).
-.tdc_check_formats <- function(files, members, rules, listing_incomplete = FALSE, opaque_archives = character(0)) {
-  fnd <- .tdc_format_findings(files, members, rules)
+.tdc_check_formats <- function(files, members, rules, listing_incomplete = FALSE,
+                               opaque_archives = character(0), budget = NULL) {
+  fnd <- .tdc_format_findings(files, members, rules, budget = budget)
   title <- "File formats"
   opaque_archives <- unique(opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)])
   incomplete_cov <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
