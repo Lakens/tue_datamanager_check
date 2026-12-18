@@ -228,10 +228,10 @@
       "description": "Add the raw data, as it was collected, before any cleaning or processing.",
       "match": {
         "names": [
-          "(?<![a-z])(?:raw|unprocessed)(?![a-z])"
+          "(?<![a-z])(?:raw|(?:un|non)[\\s._-]*(?:pre[\\s._-]*)?processed)(?![a-z])"
         ],
         "folders": [
-          "^(?:\\d+[\\s._-]+)?(?:raw|unprocessed|original|collected)(?:[\\s._-]*(?:data|files?|measurements?|recordings?))?$"
+          "^(?:\\d+[\\s._-]+)?(?:raw|(?:un|non)[\\s._-]*(?:pre[\\s._-]*)?processed|original|collected)(?:[\\s._-]*(?:data|files?|measurements?|recordings?))?$"
         ]
       },
       "required": "optional",
@@ -254,10 +254,10 @@
       "description": "Add the processed data: the digitised, cleaned or anonymised versions of the raw data.",
       "match": {
         "names": [
-          "(?<![a-z])(?:processed|cleaned?|digiti[sz]ed|anonymi[sz]ed|pseudonymi[sz]ed|preprocessed|derived)(?![a-z])"
+          "(?<![a-z])(?<!^un )(?<![^a-z]un )(?<!^non )(?<![^a-z]non )(?<!^un pre )(?<![^a-z]un pre )(?<!^non pre )(?<![^a-z]non pre )(?:processed|cleaned?|digiti[sz]ed|anonymi[sz]ed|pseudonymi[sz]ed|pre[\\s._-]*processed|derived)(?![a-z])"
         ],
         "folders": [
-          "^(?:\\d+[\\s._-]+)?(?:processed|cleaned?|derived|digiti[sz]ed|anonymi[sz]ed|pseudonymi[sz]ed|preprocessed)(?:[\\s._-]*(?:data|files?))?$"
+          "^(?:\\d+[\\s._-]+)?(?:processed|cleaned?|derived|digiti[sz]ed|anonymi[sz]ed|pseudonymi[sz]ed|pre[\\s._-]*processed)(?:[\\s._-]*(?:data|files?))?$"
         ]
       },
       "required": "optional",

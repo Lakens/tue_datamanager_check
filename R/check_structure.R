@@ -7,6 +7,25 @@
 # package (relative paths), empty ones included for a local folder, junk and
 # hidden folders left out.
 
+# Split CamelCase / PascalCase boundaries before lowercasing, for component
+# matching ("ProcessedData.csv" -> "processed data.csv", "ERBApproval.pdf" ->
+# "erb approval.pdf"). Kept separate from .tdc_norm_name() so layout and README
+# inventory matching are unaffected.
+.tdc_decamel <- function(x) {
+  x <- gsub("([A-Z]+)([A-Z][a-z])", "\\1 \\2", x, perl = TRUE)
+  x <- gsub("([a-z0-9])([A-Z])", "\\1 \\2", x, perl = TRUE)
+  tolower(x)
+}
+
+# Normalise a filename or archive stem for component name matching: split
+# CamelCase and collapse all separator runs (whitespace, "_", "-", ".") into a
+# single space so token-based negation works uniformly across all separators.
+.tdc_comp_tokens <- function(x) {
+  trimws(gsub("[[:space:]._-]+", " ", .tdc_decamel(x)))
+}
+
+.tdc_archive_seg_re <- "\\.(?:tar\\.(?:gz|bz2|xz)|zip|tar|tgz|7z|rar)$"
+
 # The package components of TU/e's archiving guidelines ("Step 1: Check what
 # you should archive"), as a table. Every component is optional: one that is
 # not found is shown as such, without a warning. A component found in another
@@ -21,12 +40,18 @@
   opaque_archives <- unique(as.character(opaque_archives))
   opaque_archives <- opaque_archives[!is.na(opaque_archives) & nzchar(opaque_archives)]
   cov_incomplete <- isTRUE(listing_incomplete) || length(opaque_archives) > 0L
-  base <- tolower(files$name)
-  segs <- strsplit(tolower(files$path), "/", fixed = TRUE)
+  base_raw <- tolower(files$name)
+  base_dec <- .tdc_decamel(files$name)
+  base_tok <- .tdc_comp_tokens(files$name)
+  segs_raw <- strsplit(files$path, "/", fixed = TRUE)
+  seg_variants <- function(s) {
+    dec <- .tdc_decamel(s)
+    c(tolower(s), .tdc_norm_name(s), dec, .tdc_norm_name(dec))
+  }
   in_folder <- function(patterns) {
-    vapply(segs, function(s) {
+    vapply(segs_raw, function(s) {
       s <- s[-length(s)]
-      length(s) > 0 && any(.tdc_match_any(s, patterns) | .tdc_match_any(.tdc_norm_name(s), patterns))
+      length(s) > 0 && any(.tdc_match_any(seg_variants(s), patterns))
     }, logical(1))
   }
   is_code <- files$data_type %in% "code"
@@ -34,21 +59,47 @@
   is_doc <- files$data_type %in% "documentation" & !is_readme
   document_groups <- c("Scientific documents", "Administrative documents")
 
+  # Exclude administrative documents (e.g. Materials/RawConsentForm.pdf) from
+  # data-component evidence while retaining genuine raw images and data files.
+  admin_comps <- Filter(function(c) identical(c$group, "Administrative documents"), rules$components)
+  admin_doc_exts <- c("pdf", "doc", "docx", "odt", "rtf", "txt", "md")
+  is_admin_doc <- rep(FALSE, nrow(files))
+  if (nrow(files) && length(admin_comps)) {
+    for (ac in admin_comps) {
+      am <- ac$match
+      ah <- rep(FALSE, nrow(files))
+      if (!is.null(am$names)) {
+        ah <- ah | .tdc_match_any(base_raw, am$names) | .tdc_match_any(base_dec, am$names) | .tdc_match_any(base_tok, am$names)
+      }
+      if (!is.null(am$folders)) ah <- ah | in_folder(am$folders)
+      is_admin_doc <- is_admin_doc | (ah & (files$ext %in% admin_doc_exts))
+    }
+  }
+
   # Each data file belongs to ONE data component: the one whose folder rule
   # matches its top-most folder ("raw_data/fig5/x.tif" is raw data, although
-  # "fig5" is also a figure folder), else the first whose name rule matches.
+  # "fig5" is also a figure folder), or whose name rule matches a parent archive
+  # segment ("SpecimIQ-1.0.0-rawData.zip/foo.raw"), else the first whose name
+  # rule matches the file's own name.
   data_comps <- Filter(function(c) c$group == "Data", rules$components)
   data_of <- vapply(seq_len(nrow(files)), function(i) {
-    if (is_code[[i]] || is_readme[[i]]) return(NA_character_)
-    s <- segs[[i]]
+    if (is_code[[i]] || is_readme[[i]] || is_doc[[i]] || is_admin_doc[[i]]) return(NA_character_)
+    s <- segs_raw[[i]]
     for (seg in s[-length(s)]) {
+      vars <- seg_variants(seg)
       for (c in data_comps) {
-        if (!is.null(c$match$folders) &&
-            any(.tdc_match_any(c(seg, .tdc_norm_name(seg)), c$match$folders))) return(c$id)
+        if (!is.null(c$match$folders) && any(.tdc_match_any(vars, c$match$folders))) return(c$id)
+      }
+      if (grepl(.tdc_archive_seg_re, seg, ignore.case = TRUE, perl = TRUE)) {
+        stem <- sub(.tdc_archive_seg_re, "", seg, ignore.case = TRUE, perl = TRUE)
+        stem_tok <- .tdc_comp_tokens(stem)
+        for (c in data_comps) {
+          if (!is.null(c$match$names) && any(.tdc_match_any(stem_tok, c$match$names))) return(c$id)
+        }
       }
     }
     for (c in data_comps) {
-      if (!is.null(c$match$names) && any(.tdc_match_any(base[[i]], c$match$names))) return(c$id)
+      if (!is.null(c$match$names) && any(.tdc_match_any(base_tok[[i]], c$match$names))) return(c$id)
     }
     NA_character_
   }, character(1))
@@ -56,7 +107,12 @@
   rows <- lapply(rules$components, function(comp) {
     m <- comp$match
     hit <- rep(FALSE, nrow(files))
-    if (!is.null(m$names)) hit <- hit | .tdc_match_any(base, m$names)
+    if (!is.null(m$names)) {
+      # Preserve literal filename/extension for extension-sensitive rules (e.g.
+      # metadata_form's \.(?:xml|json)$); Data components use token-only matching
+      # via `data_of` above so compound negation applies across all separators.
+      hit <- hit | .tdc_match_any(base_raw, m$names) | .tdc_match_any(base_dec, m$names) | .tdc_match_any(base_tok, m$names)
+    }
     if (!is.null(m$folders)) hit <- hit | in_folder(m$folders)
     if (!is.null(m$doc_role)) hit <- hit | (files$doc_role %in% unlist(m$doc_role))
     if (!is.null(m$data_type)) hit <- hit | (files$data_type %in% unlist(m$data_type))
@@ -198,7 +254,7 @@
 # The names that make a top folder a component folder (layout C): each may be
 # plural, or have "data", "files" or "code" added ("raw_data", "code_files").
 .tdc_component_folder_words <- c(
-  "data", "dataset", "raw", "processed", "analy[sz]ed", "original", "cleaned", "derived", "final",
+  "data", "dataset", "raw", "un ?processed", "non ?processed", "processed", "analy[sz]ed", "original", "cleaned", "derived", "final",
   "code", "script", "software", "src", "model", "notebook", "analysis", "analyses",
   "doc", "documentation", "document", "method", "protocol", "material", "manuscript", "paper", "supplementary",
   "admin", "administrative", "ethics", "consent", "agreement",
@@ -246,7 +302,8 @@
          unmatched = top_folders[is.na(part_of)])
   })
   word_re <- sprintf("^(?:%s)s?(?: (?:data|files?|code))?$", paste(.tdc_component_folder_words, collapse = "|"))
-  generic <- grepl(word_re, norm, perl = TRUE)
+  norm_dec <- .tdc_norm_name(.tdc_decamel(top_folders))
+  generic <- grepl(word_re, norm, perl = TRUE) | grepl(word_re, norm_dec, perl = TRUE)
   fits[[length(fits) + 1]] <- list(title = "folders by component", coverage = mean(generic),
                                    required_ok = TRUE, unmatched = top_folders[!generic])
   ok <- vapply(fits, function(f) f$required_ok && f$coverage >= lim$min_layout_coverage, logical(1))
